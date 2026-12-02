@@ -247,10 +247,12 @@
       el('option', { value: 'all', text: 'All categories' }),
       categories.map(function (c) { return el('option', { value: c, text: c + ' (' + DATA.rows.filter(function (r) { return (r.category || 'Other') === c; }).length + ')', selected: c === state.category ? 'selected' : null }); })
     );
+    cat.addEventListener('change', function () { state.category = cat.value; writeHash(); render(); });
     var chn = el('select', { id: 'chain', 'aria-label': 'Filter by chain' },
       el('option', { value: 'all', text: 'All chains' }),
       chains.map(function (c) { return el('option', { value: c, text: c, selected: c === state.chain ? 'selected' : null }); })
     );
+    chn.addEventListener('change', function () { state.chain = chn.value; writeHash(); render(); });
     var wl = el('label', { class: 'check' },
       el('input', { type: 'checkbox', checked: state.watchlist ? 'checked' : null }),
       'Watchlist only'
@@ -380,7 +382,7 @@
       el('td', { class: 'num', text: '—' }),
       el('td', { class: 'num', text: fmtMult(DATA.global_multiple) }),
       el('td', null, el('span', { class: 'chip watch', text: 'MARKET MEDIAN' }))
-    );
+    ));
     return el('section', { class: 'panel method' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', null, 'Every row is scored by one function of the snapshot figures. ', el('b', { text: 'No protocol name is special-cased, and no row is hand-picked.' })),
