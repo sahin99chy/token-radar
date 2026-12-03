@@ -22,6 +22,12 @@
 // What the multiple uses is the snapshot's circulating market cap, the value the snapshot records.
 // A launch's fully-diluted value would typically be higher, so this reads conservative by design.
 //
+// radar-peer-2 adds four analysis signals per row, computed from the same snapshot: chain_count
+// (how many chains the protocol runs on), category_share (its TVL as a share of its category's
+// total TVL), category_tvl_rank (its TVL rank inside its category) and category_count (how many
+// protocols share the category). They do NOT enter the formula: they help a reader judge a row,
+// they never change its implied value. The formula is unchanged from radar-peer-1.
+//
 // The board covers every protocol the snapshot's watchlist names, plus every other rankable
 // pre-token protocol below the watchlist floor, strongest implied value first. Live-token
 // protocols are kept apart and shown with the market's own market cap, never mixed into the
@@ -80,10 +86,10 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-peer-1';
+export const MODEL_VERSION = 'radar-peer-2';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
-export const LIVE_ROWS = 24;
+export const LIVE_ROWS = 48;
 
 /** One category's peer calibration: the multiple the model applies to it. */
 export interface PeerCalibration {
@@ -116,6 +122,11 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  /** New in radar-peer-2: analysis signals, computed from the snapshot, not formula inputs. */
+  chain_count: number;
+  category_share: number;
+  category_tvl_rank: number;
+  category_count: number;
   model: {
     peer_multiple: number;
     peer_peers: number;
@@ -146,6 +157,11 @@ export interface RadarRow {
   peer_source: 'category' | 'global';
   growth_multiplier: number;
   maturity_multiplier: number;
+  /** New in radar-peer-2: analysis signals, computed from the snapshot, not formula inputs. */
+  chain_count: number;
+  category_share: number;
+  category_tvl_rank: number;
+  category_count: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -325,6 +341,22 @@ const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const calibration = calibratePeers(snapshot, model);
   const index = bySlug(snapshot.protocols);
+  // Category context for the radar-peer-2 signals: every protocol's TVL counts toward its
+  // category's total, and the TVL order inside a category gives each protocol its rank there.
+  const categoryTotal = new Map<string, number>();
+  const categoryMembers = new Map<string, SnapshotProtocol[]>();
+  for (const p of snapshot.protocols) {
+    const key = p.category ?? 'Other';
+    categoryTotal.set(key, (categoryTotal.get(key) ?? 0) + p.tvl_usd);
+    const list = categoryMembers.get(key);
+    if (list) list.push(p);
+    else categoryMembers.set(key, [p]);
+  }
+  const categoryRank = new Map<string, number>();
+  for (const [key, list] of categoryMembers) {
+    const ordered = list.slice().sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    ordered.forEach((p, i) => categoryRank.set(p.slug, i + 1));
+  }
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug it names, even one the snapshot no longer carries
   // (it cannot, but the board's coverage is the gate's row and is never gambled on a missing record).
@@ -359,6 +391,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     token_status: 'pre-token',
     age_days: s.age,
     implied_value_usd: s.implied,
+    chain_count: s.p.chains.length,
+    category_share: round4(s.p.tvl_usd / (categoryTotal.get(s.p.category ?? 'Other') ?? s.p.tvl_usd)),
+    category_tvl_rank: categoryRank.get(s.p.slug) ?? 1,
+    category_count: categoryMembers.get(s.p.category ?? 'Other')?.length ?? 1,
     model: {
       peer_multiple: round4(s.peerMultiple),
       peer_peers: s.peerPeers,
@@ -512,6 +548,10 @@ export function radarRow(row: BoardRow): RadarRow {
     peer_source: row.model.peer_source,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    chain_count: row.chain_count,
+    category_share: row.category_share,
+    category_tvl_rank: row.category_tvl_rank,
+    category_count: row.category_count,
   };
 }
 
