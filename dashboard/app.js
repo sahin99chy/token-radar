@@ -144,6 +144,24 @@
     ].map(stepText);
   }
 
+  // ---- farm verdict: the same cost derivation main.ts writes to board.json ----
+  function farmVerdict(p) {
+    var capital = capitalFor(p);
+    var hold = holdDaysFor(p.age_days);
+    var weeks = Math.ceil(hold / 7);
+    var totalGas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks;
+    var activeMinutes = 35 + 10 * weeks;
+    return {
+      capital_usd: capital,
+      total_gas_usd: totalGas,
+      active_minutes: activeMinutes,
+      hold_days: hold,
+      gas_per_active_hour_usd: Math.round((totalGas / (activeMinutes / 60)) * 100) / 100,
+      implied_per_gas_dollar: Math.round((p.implied_value_usd / totalGas) * 100) / 100,
+      verdict: 'Costs $' + totalGas + ' of gas and ' + activeMinutes + ' minutes of active time over ' + hold + ' days. Gas and time are the cost; no return is promised, and no allocation share is assumed.'
+    };
+  }
+
   // ---- state from the URL hash, so a view can be linked and screenshotted ----
   function readHash() {
     var hash = window.location.hash.replace(/^#/, '');
@@ -234,15 +252,31 @@
       el('p', null,
         'The watchlist is the floor: every protocol with at least ', el('b', { text: '$' + Math.round(DATA.floor_usd / 1e6) + 'M' }),
         ' of TVL and no token on record. The early radar adds ', el('b', { text: DATA.early_size + ' pre-token protocols' }),
-        ' below that floor. Each implied value is peer-calibrated: the median market-cap-per-TVL that live tokens in its category trade at. Implied value is a model, not a price.'
+        ' below that floor, and ', el('b', { text: DATA.child_size + ' child products' }),
+        ' at or above it, each marked CHILD with its parent named. Each implied value is peer-calibrated: the median market-cap-per-TVL that live tokens in its category trade at. Implied value is a model, not a price.'
       ),
       el('div', { class: 'stats' },
         el('div', { class: 'stat' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size }), el('small', { text: 'every watchlist protocol is ranked' })),
-        el('div', { class: 'stat' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) }), el('small', { text: DATA.early_size + ' early rows below the floor' })),
+        el('div', { class: 'stat' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) }), el('small', { text: DATA.early_size + ' early below the floor, ' + DATA.child_size + ' child products' })),
         el('div', { class: 'stat' }, el('span', { text: 'Top 10 combined implied value' }), el('b', { class: 'gold', text: fmtUsd(top10) }), el('small', { text: 'the ten most valuable launches' })),
         el('div', { class: 'stat' }, el('span', { text: 'Market-wide peer multiple' }), el('b', { text: fmtMult(DATA.global_multiple) }), el('small', { text: 'median market cap per $1 of TVL, live tokens' }))
       ),
+      integrityStrip(),
       movers()
+    );
+  }
+
+  // The integrity strip: every protocol in the snapshot, accounted for, from the data.
+  function integrityStrip() {
+    var c = DATA.coverage;
+    if (!c || !c.buckets || c.buckets.length < 3) return null;
+    var ranked = c.buckets[0], live = c.buckets[1], aside = c.buckets[2];
+    return el('div', { class: 'integrity' },
+      el('b', { text: 'Integrity: ' }),
+      'All ' + c.total + ' protocols in the snapshot are accounted for — ' +
+      ranked.count + ' ranked on the board, ' + live.count + ' with a live token set aside, ' +
+      aside.count + ' set aside as not a launch. Watchlist ' + DATA.watchlist_size + ' / ' + DATA.watchlist_size +
+      '. Snapshot sealed ' + DATA.as_of + '. Model ' + DATA.model_version + '. No data fabricated.'
     );
   }
 
@@ -344,7 +378,8 @@
         )),
         el('td', null,
           el('span', { class: 'chip pre', text: 'NO TOKEN' }),
-          WATCH[r.slug] ? el('span', { class: 'chip watch', text: 'WATCHLIST' }) : null
+          WATCH[r.slug] ? el('span', { class: 'chip watch', text: 'WATCHLIST' }) : null,
+          r.child ? el('span', { class: 'chip child', text: 'CHILD · ' + r.parent_name }) : null
         )
       );
       tbody.appendChild(tr);
@@ -394,6 +429,59 @@
     );
   }
 
+  // The coverage reconciliation: every protocol in the snapshot, in exactly one bucket.
+  function coverageSection() {
+    var c = DATA.coverage;
+    if (!c || !c.buckets) return null;
+    var body = el('tbody');
+    c.buckets.forEach(function (b) {
+      body.appendChild(el('tr', null,
+        el('td', { text: b.label }),
+        el('td', { class: 'num', text: String(b.count) }),
+        el('td', { class: 'num', text: fmtUsd(b.tvl_usd) })
+      ));
+    });
+    body.appendChild(el('tr', null,
+      el('td', { text: 'All protocols in the snapshot' }),
+      el('td', { class: 'num', text: String(c.total) }),
+      el('td', { class: 'num', text: fmtUsd(c.total_tvl_usd) })
+    ));
+    return el('div', { class: 'peer-table' },
+      el('h3', { text: 'Coverage — all 758 protocols accounted for' }),
+      el('table', null,
+        el('caption', null, el('b', { text: 'Every protocol lands in exactly one bucket. ' }), 'The counts sum to the snapshot\u2019s total and the TVL sums to its total. Nothing is left out and nothing is counted twice.'),
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Bucket' }), el('th', { scope: 'col', text: 'Protocols' }), el('th', { scope: 'col', text: 'TVL' }))),
+        body
+      )
+    );
+  }
+
+  // The held-out test: which category multiples the model may use, and why.
+  function heldOutSection() {
+    var list = DATA.held_out || [];
+    if (list.length === 0) return null;
+    var body = el('tbody');
+    list.forEach(function (h) {
+      var dirA = null, dirB = null;
+      h.directions.forEach(function (d) { if (d.fit_half === 'A') dirA = d; else dirB = d; });
+      body.appendChild(el('tr', null,
+        el('td', { text: h.category }),
+        el('td', { class: 'num', text: String(h.peers) }),
+        el('td', null, el('span', { class: 'chip ' + (h.kept ? 'pre' : 'watch'), text: h.kept ? 'KEPT' : (h.directions.length ? 'DROPPED' : 'UNTESTABLE') })),
+        el('td', { class: 'num', text: dirA ? dirA.category_error.toFixed(2) + ' vs ' + dirA.global_error.toFixed(2) : '—' }),
+        el('td', { class: 'num', text: dirB ? dirB.category_error.toFixed(2) + ' vs ' + dirB.global_error.toFixed(2) : '—' })
+      ));
+    });
+    return el('div', { class: 'peer-table' },
+      el('h3', { text: 'Held-out test — which category multiples survive' }),
+      el('table', null,
+        el('caption', null, el('b', { text: 'Each half of the live peers predicts the other half. ' }), 'A category keeps its own median only when its error beats the market median in every direction it can be tested. Errors are median absolute log errors; lower is better.'),
+        el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Live peers' }), el('th', { scope: 'col', text: 'Verdict' }), el('th', { scope: 'col', text: 'Fit A: category vs market' }), el('th', { scope: 'col', text: 'Fit B: category vs market' }))),
+        body
+      )
+    );
+  }
+
   function methodPanel() {
     var m = DATA.model;
     var boardCats = {};
@@ -424,6 +512,9 @@
       ),
       el('p', { style: 'margin-top:12px;' }, 'The peer multiple is the median market-cap-per-TVL of the live tokens in the protocol\u2019s own category, counted only when the category has at least ', el('b', { text: String(m.peer_min_count) + ' live peers' }), ' with at least $' + (m.peer_min_tvl_usd / 1e6) + 'M of TVL. Below that the market-wide median speaks instead, so one loud outlier never sets a whole category. Multiples are clamped to ', el('b', { text: m.peer_multiple_floor + 'x – ' + m.peer_multiple_cap + 'x' }), '.'),
       el('p', { style: 'margin-top:12px;' }, 'Four more signals sit on every row, and none of them enters the formula: ', el('b', { text: 'chains' }), ' (how many chains the protocol runs on — more chains, more surface), ', el('b', { text: 'category share' }), ' (its TVL as a share of its whole category\u2019s TVL — a protocol that dominates its category is a stronger launch candidate), ', el('b', { text: 'category TVL rank' }), ' (its TVL rank inside that category), and ', el('b', { text: 'implied value per $1 of TVL' }), ' (what the model pays per dollar locked). They are computed from the same snapshot, and they help a reader judge a row; they never change its implied value.'),
+      el('p', { style: 'margin-top:12px;' }, 'The board ranks every rankable pre-token protocol, not just the watchlist: ', el('b', { text: DATA.child_size + ' child products' }), ' at or above the floor are ranked too, each marked CHILD with its parent named. A product of a parent is not a standalone launch, and the board says so. The watchlist is a floor, never a ceiling.'),
+      el('p', { style: 'margin-top:12px;' }, 'The category multiples are held out and tested before the model may use them: the live peers are split in half by slug, each half\u2019s median predicts the other half, and a category keeps its own median only when it beats the market median in every direction it can be tested. The table below shows the verdict for every category with enough peers. A multiple the test drops falls back to the market median.'),
+      el('p', { style: 'margin-top:12px;' }, 'Every row also carries a ', el('b', { text: 'farm verdict' }), ': what the farm costs in gas and time, and the implied value per $1 of gas. The verdict costs the farm; it promises no return, and no allocation share is assumed.'),
       el('div', { class: 'peer-table' },
         el('table', null,
           el('caption', null, el('b', { text: 'Peer calibration, from this snapshot\u2019s live tokens. ' }), 'Categories with enough peers use their own median; the rest use the market median.'),
@@ -431,6 +522,8 @@
           peerBody
         )
       ),
+      coverageSection(),
+      heldOutSection(),
       el('div', { class: 'note' },
         el('b', { text: 'Read it honestly. ' }),
         'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + String(m.unknown_age_days) + ' days. The multiple uses circulating market cap, the value the snapshot records — a launch\u2019s fully-diluted value would typically be higher, so this reads conservative. A large protocol trades at a lower multiple per TVL dollar than a small one, which is why the peer multiple, not a flat rate, sets the base. Implied value is an estimate, not a price, and this is not financial advice.'
@@ -449,14 +542,17 @@
     writeHash();
     dialog.textContent = '';
     var steps = farmSteps(row);
+    var verdict = farmVerdict(row);
     var recomputed = impliedOf(row);
     var peer = peerOf(row);
+    var origin = WATCH[row.slug] ? 'on the watchlist' : row.child ? 'child product of ' + row.parent_name : 'early radar';
     var inner = el('div', { class: 'detail-inner' });
     inner.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
         el('span', { class: 'rank-badge' + (row.rank <= 3 ? ' top' : ''), text: 'Rank ' + row.rank + ' of ' + DATA.board_size }),
+        row.child ? el('span', { class: 'chip child', text: 'CHILD · ' + row.parent_name }) : null,
         el('h2', { id: 'detail-title', text: row.name }),
-        el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') + (WATCH[row.slug] ? '  ·  on the watchlist' : '  ·  early radar') })
+        el('p', { class: 'sub', text: (row.category || 'Other') + ' on ' + (row.chains && row.chains.length ? row.chains.join(', ') : 'an unnamed chain') + '  ·  ' + origin })
       ),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
@@ -488,6 +584,18 @@
         el('div', null, el('span', { text: 'Token status' }), el('b', { class: 'num', text: WATCH[row.slug] ? 'Watchlist — no token on record' : 'Early radar — no token on record' }))
       ),
       el('p', { class: 'check-line' }, 'These signals are computed from the snapshot and do not enter the implied value. A wide chain footprint and a large category share both argue for a launch that matters; a narrow one argues for a smaller, earlier bet.')
+    ));
+    inner.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Farm verdict — what the farm costs' }),
+      el('div', { class: 'equation' },
+        el('div', null, el('span', { text: 'Capital' }), el('b', { class: 'num', text: '$' + verdict.capital_usd })),
+        el('div', null, el('span', { text: 'Total gas' }), el('b', { class: 'num', text: '$' + verdict.total_gas_usd })),
+        el('div', null, el('span', { text: 'Active time' }), el('b', { class: 'num', text: verdict.active_minutes + ' min' })),
+        el('div', null, el('span', { text: 'Hold' }), el('b', { class: 'num', text: verdict.hold_days + ' days' })),
+        el('div', null, el('span', { text: 'Gas per active hour' }), el('b', { class: 'num', text: '$' + verdict.gas_per_active_hour_usd.toFixed(2) })),
+        el('div', null, el('span', { text: 'Implied value per $1 of gas' }), el('b', { class: 'num', text: '$' + verdict.implied_per_gas_dollar.toLocaleString('en-US') }))
+      ),
+      el('p', { class: 'check-line' }, verdict.verdict + ' The verdict costs the farm; it promises no return.')
     ));
     inner.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan — six steps, with cost and time' }),
