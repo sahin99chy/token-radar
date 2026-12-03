@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/token-radar-01/sahin99chy/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/sahin99chy/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Token Radar ranks pre-token DeFi protocols by peer-calibrated implied launch value, with a farm plan for each. It reads a sealed DefiLlama snapshot, values each protocol at the median market-cap-per-TVL that live tokens in its own category trade at, and hands in a static dashboard: a sortable, filterable board, a detail view per protocol, the live-token set it calibrates against, and the calibration behind the model.
+Token Radar ranks pre-token DeFi protocols by peer-calibrated implied launch value, with a farm plan for each. It reads a sealed DefiLlama snapshot, values each protocol at the median market-cap-per-TVL that live tokens in its category trade at — when that category term passes two held-out tests, else the market-wide median — and hands in a static dashboard: a sortable, filterable board with each row's token odds (the chance its token 2x or 5x, from the peers' record), a detail view per protocol, the live-token set it calibrates against, and the calibration behind the model.
 
 ## Run it
 
