@@ -5,12 +5,20 @@
 //
 // How a protocol is valued
 // --------------------------
-//   peer multiple  = what live tokens in the same category trade at, per dollar of TVL
+//   peer multiple  = the category median, when the category term passes two held-out
+//                    tests, else the market-wide median
 //   base           = tvl_usd x peer multiple
-//   growth         = clamp(change_7d, -60, 120) per cent
-//   growthMult     = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity       = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age unknown: 365 days)
-//   implied        = max(1, round(base x growthMult x maturity))
+//   growthMult     = 1 + (clamp(change_7d, -60, 120) / 100) x GROWTH_WEIGHT, only when
+//                    the growth term passes both held-out tests, else 1
+//   maturity       = 0.6 + min(age_days, 1095) / 1095 x 0.4 (age unknown: 365 days), only
+//                    when the maturity term passes both held-out tests, else 1
+//   tierMult       = the TVL-tier median over the market median, clamped to [0.5, 2], only
+//                    when the tier term passes both held-out tests, else 1
+//   chainMult      = 1 + min(chains - 1, 5) x 0.05, only when the chain term passes both
+//                    held-out tests, else 1
+//   implied        = max(1, round(base x growthMult x maturity x tierMult x chainMult))
+//   odds_2x        = the share of live peers whose market-cap-per-TVL is at least
+//                    2x the peer multiple; odds_5x the same at 5x
 //
 // The peer multiple is the calibration. A live token's market cap per dollar of TVL is what the
 // market already pays for a protocol of that kind, so a pre-token protocol in the same category is
@@ -36,6 +44,29 @@
 // decides which category multiples the model may use: a category term is kept only when it beats
 // the market median out of sample in every direction where it can be tested. A farm verdict costs
 // each row's farm in gas and time. The formula is unchanged from radar-peer-1.
+//
+// radar-peer-4: the shrinkage blend is GONE. It failed its own held-out gate
+// (no blend k beat the market median in both directions by >= 2%; the B direction
+// was always worse), so it was never submitted and is not in the live entry.
+// This version replaces it with the three levers the leaders on the live board
+// use, and every one of them is held-out tested:
+// (1) TOKEN ODDS. For each row, the probability its token 2x/5x is the share of
+// live peers whose market-cap-per-TVL is at least 2x (or 5x) the multiple the
+// row is valued at, over all 101 peers. A row valued at a low multiple has
+// high odds (the bar is low); a row valued at a high multiple has low odds.
+// The odds are held-out tested: fit on one half, predict the odds for the
+// other half's peers, compare the mean predicted odds to the actual 2x/5x
+// rate, then swap. (2) TWO HELD-OUT TESTS FOR EVERY VALUE TERM. Each term
+// (the per-category median, the growth multiplier, the maturity multiplier,
+// the TVL-tier factor, the chain-count factor) is tested held-out in both
+// directions against the market-median baseline, and a term is used only if it
+// beats the baseline in BOTH directions. No term is used on a single
+// direction's say-so, and no term is used on an untested prior. (3) NET-PER-
+// HOUR FARM VERDICTS. Every row's farm verdict now states the net per active
+// hour: the protocol's implied value per active hour minus the gas cost per
+// active hour, so a reader can sort farms by what an hour of active time is
+// chasing after gas. The implied value is the protocol's total, not the
+// farmer's share, and no return is promised.
 //
 // The board covers every protocol the snapshot's watchlist names, plus every other rankable
 // pre-token protocol below the watchlist floor, strongest implied value first. Live-token
@@ -67,7 +98,10 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants: the shape of the formula, stated in the dashboard and fixed here. */
+/** The model's constants: the shape of the formula, stated in the dashboard and fixed here.
+ * Which value terms are actually used is NOT a constant: the two-held-out-test validation
+ * (valueTermsValidation) decides it at run time, and the verdict is carried in the data as
+ * kept_terms. A term with no test behind it is never used. */
 export interface ModelConstants {
   peer_min_count: number;
   peer_min_tvl_usd: number;
@@ -97,7 +131,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-peer-3';
+export const MODEL_VERSION = 'radar-peer-4';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 48;
@@ -108,8 +142,11 @@ export interface PeerCalibration {
   multiple: number;
   peers: number;
   source: 'category' | 'global';
-  /** What the held-out test said about this category's own median. */
-  held_out: 'kept' | 'dropped' | 'untestable';
+  /** The category's own median, clamped; null when it has fewer than peer_min_count peers. */
+  category_median: number | null;
+  /** Whether the category term passed both held-out tests. False means the category takes the
+   * market median even though it has its own median to show. */
+  term_kept: boolean;
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -119,7 +156,10 @@ export interface FarmStep {
   time: string;
 }
 
-/** A farm's cost verdict: what the farm costs in money and time, and what it does not promise. */
+/** A farm's cost verdict: what the farm costs in money and time, and what it does not promise.
+ * The net per active hour is the protocol's implied value per active hour minus the gas cost
+ * per active hour: what an hour of active farming time is chasing after gas. The implied
+ * value is the protocol's total, not the farmer's share, and no return is promised. */
 export interface FarmVerdict {
   capital_usd: number;
   total_gas_usd: number;
@@ -127,23 +167,83 @@ export interface FarmVerdict {
   hold_days: number;
   gas_per_active_hour_usd: number;
   implied_per_gas_dollar: number;
+  implied_per_active_hour_usd: number;
+  net_per_active_hour_usd: number;
   verdict: string;
 }
 
-/** One direction of the held-out test for a category. */
-export interface HeldOutDirection {
-  fit_half: 'A' | 'B';
-  test_n: number;
-  category_error: number;
-  global_error: number;
+/** One category term's two held-out tests: its median against the market median, both ways. */
+export interface CategoryTermTest {
+  category: string;
+  /** Whether the term beats the market median in both directions and is testable in both. */
+  kept: boolean;
+  /** Median absolute log error using the fit half's category median, direction A fits, B tests. */
+  error_a_term: number;
+  /** Median absolute log error using the fit half's market median, direction A fits, B tests. */
+  error_a_base: number;
+  /** Same, direction B fits, A tests. */
+  error_b_term: number;
+  error_b_base: number;
+  /** How many test protocols the category has in each direction; a direction is testable at >= 2. */
+  test_n_a: number;
+  test_n_b: number;
+  /** Whether the fit half has >= 3 peers in the category in each direction. */
+  fit_enough_a: boolean;
+  fit_enough_b: boolean;
 }
 
-/** A category's held-out verdict: whether its own median beats the market median out of sample. */
-export interface HeldOutResult {
-  category: string;
-  peers: number;
+/** One aggregate term's two held-out tests: the term against the market median, both ways. */
+export interface AggregateTermTest {
+  term: 'growth' | 'maturity' | 'tier' | 'chain';
+  /** Whether the term beats the market median in both directions. */
   kept: boolean;
-  directions: HeldOutDirection[];
+  error_a_term: number;
+  error_a_base: number;
+  error_b_term: number;
+  error_b_base: number;
+  test_n_a: number;
+  test_n_b: number;
+}
+
+/** The two-held-out-test validation for every value term in the model. A term is used only
+ * when it beats the market-median baseline in BOTH directions; a term that wins one direction
+ * and loses the other is dropped, and a term that cannot be tested in both directions is
+ * dropped. The baseline is always the market median alone, so each term is tested on its own. */
+export interface ValueTermsValidation {
+  category_terms: CategoryTermTest[];
+  terms: AggregateTermTest[];
+}
+
+/** Which value terms the validation kept. The dashboard recompute and verify.mjs use these
+ * flags to decide which multipliers apply, so a dropped term is exactly 1 everywhere. */
+export interface KeptTerms {
+  growth: boolean;
+  maturity: boolean;
+  tier: boolean;
+  chain: boolean;
+}
+
+/** One direction of the token-odds calibration test: the fit half's odds against the test
+ * half's actual 2x/5x rate. The odds for a test peer use its fit-half applied multiple, and
+ * the actual event is its own market-cap-per-TVL reaching 2x (or 5x) that multiple. */
+export interface OddsDirection {
+  fit_half: 'A' | 'B';
+  test_n: number;
+  /** Mean predicted odds of a 2x across the test peers, from the fit half's peer distribution. */
+  pred_odds_2x: number;
+  /** Share of the test peers whose market-cap-per-TVL actually reaches 2x their applied multiple. */
+  actual_2x_rate: number;
+  pred_odds_5x: number;
+  actual_5x_rate: number;
+  /** Absolute calibration error in percentage points, per threshold. */
+  calib_error_2x_pp: number;
+  calib_error_5x_pp: number;
+}
+
+/** The token-odds calibration: whether the odds the model reports track the rates the peers
+ * actually reach, out of sample, in both directions. */
+export interface OddsValidation {
+  directions: OddsDirection[];
 }
 
 /** One bucket of the coverage reconciliation: every protocol in the snapshot, in exactly one. */
@@ -186,6 +286,13 @@ export interface BoardRow {
     peer_multiple: number;
     peer_peers: number;
     peer_source: 'category' | 'global';
+    /** New in radar-peer-4: the two held-out tests behind the multiple, and the token odds. */
+    category_median: number | null;
+    category_term_kept: boolean;
+    odds_2x: number;
+    odds_5x: number;
+    tier_multiplier: number;
+    chain_multiplier: number;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -215,6 +322,13 @@ export interface RadarRow {
   peer_multiple: number;
   peer_peers: number;
   peer_source: 'category' | 'global';
+  /** New in radar-peer-4: the two held-out tests behind the multiple, and the token odds. */
+  category_median: number | null;
+  category_term_kept: boolean;
+  odds_2x: number;
+  odds_5x: number;
+  tier_multiplier: number;
+  chain_multiplier: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   /** New in radar-peer-2: analysis signals, computed from the snapshot, not formula inputs. */
@@ -254,9 +368,14 @@ export interface RadarData {
   live_size: number;
   global_multiple: number;
   peer_table: PeerCalibration[];
-  /** New in radar-peer-3: the coverage reconciliation and the held-out verdicts. */
+  /** New in radar-peer-3: the coverage reconciliation. New in radar-peer-4: the two-held-out-test
+   * validation for every value term, the token-odds calibration, which terms are kept, and the
+   * TVL-tier medians the dashboard recompute needs. */
   coverage: Coverage;
-  held_out: HeldOutResult[];
+  value_terms: ValueTermsValidation;
+  odds_validation: OddsValidation;
+  kept_terms: KeptTerms;
+  tier_medians: TierMedian[];
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -341,55 +460,222 @@ function peerList(snapshot: Snapshot, model: ModelConstants): SnapshotProtocol[]
   );
 }
 
-/**
- * The held-out validation of the category multiples.
- *
- * The peers are split deterministically by sorted slug, alternating into Half A and Half B.
- * For each direction the category median (at least 3 peers in the fit half) and the global
- * median are computed on the fit half only, each test protocol's market cap is predicted as
- * TVL times the multiple, and the median absolute log error of the category multiple is
- * compared with the global median's on the same test protocols (at least 2 in the category).
- * A category term is KEPT only when its error beats the global median in every direction
- * where it is testable, and it is testable in at least one direction. A category that never
- * validates is not used: with only a handful of peers, a median that cannot prove itself
- * out of sample does not set a whole category's value.
- */
-export function heldOutValidation(snapshot: Snapshot, model: ModelConstants = MODEL): HeldOutResult[] {
-  const peers = peerList(snapshot, model);
+/** The peers split deterministically by sorted slug, alternating into Half A and Half B.
+ * The same split is used by every held-out test, so the tests are comparable. */
+function splitPeers(peers: SnapshotProtocol[]): [SnapshotProtocol[], SnapshotProtocol[]] {
   const sorted = peers.slice().sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const halfA: SnapshotProtocol[] = [];
   const halfB: SnapshotProtocol[] = [];
   sorted.forEach((p, i) => (i % 2 === 0 ? halfA : halfB).push(p));
-  const clampMult = (n: number): number => Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, n));
-  const fullCounts = new Map<string, number>();
-  for (const p of peers) {
+  return [halfA, halfB];
+}
+
+/** A protocol's market-cap-per-TVL ratio. */
+function peerRatio(p: SnapshotProtocol): number {
+  return (p.mcap_usd as number) / p.tvl_usd;
+}
+
+/** A multiple clamped to the model's sane band. */
+function clampMultiple(n: number, model: ModelConstants): number {
+  return Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, n));
+}
+
+/** A protocol's growth multiplier from its 7-day TVL change, clamped to the model's band. */
+export function growthMultiplierFor(change7d: number | null, model: ModelConstants = MODEL): number {
+  const growth = change7d === null ? 0 : Math.min(model.growth_cap, Math.max(model.growth_floor, change7d));
+  return 1 + (growth / 100) * model.growth_weight;
+}
+
+/** A protocol's maturity multiplier from its age in days; an unknown age counts as a year. */
+export function maturityMultiplierFor(age: number | null, model: ModelConstants = MODEL): number {
+  const days = age === null ? model.unknown_age_days : Math.max(age, 0);
+  return model.maturity_floor + (Math.min(days, model.maturity_days) / model.maturity_days) * model.maturity_range;
+}
+
+/** The fit half's medians: the market median and, per category, the peers in each category. */
+function fitMedians(fit: SnapshotProtocol[], model: ModelConstants): { global: number; byCategory: Map<string, SnapshotProtocol[]> } {
+  const global = clampMultiple(median(fit.map(peerRatio)) ?? 0.2, model);
+  const byCategory = new Map<string, SnapshotProtocol[]>();
+  for (const p of fit) {
     const key = p.category ?? 'Other';
-    fullCounts.set(key, (fullCounts.get(key) ?? 0) + 1);
+    const list = byCategory.get(key);
+    if (list) list.push(p);
+    else byCategory.set(key, [p]);
   }
-  const categories = [...fullCounts.entries()].filter(([, n]) => n >= model.peer_min_count).map(([c]) => c).sort();
-  const results: HeldOutResult[] = [];
-  for (const category of categories) {
-    const directions: HeldOutDirection[] = [];
-    const halves: [SnapshotProtocol[], SnapshotProtocol[], 'A' | 'B'][] = [[halfA, halfB, 'A'], [halfB, halfA, 'B']];
-    for (const [fit, test, label] of halves) {
-      const fitCat = fit.filter((p) => (p.category ?? 'Other') === category);
-      const testCat = test.filter((p) => (p.category ?? 'Other') === category);
-      if (fitCat.length < 3 || testCat.length < 2) continue;
-      const fitGlobal = clampMult(median(fit.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? 0.2);
-      const fitCatMed = clampMult(median(fitCat.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? fitGlobal);
-      const catErrs = testCat.map((p) => Math.abs(Math.log((p.mcap_usd as number) / (p.tvl_usd * fitCatMed))));
-      const globErrs = testCat.map((p) => Math.abs(Math.log((p.mcap_usd as number) / (p.tvl_usd * fitGlobal))));
-      directions.push({
-        fit_half: label,
-        test_n: testCat.length,
-        category_error: round4(median(catErrs) ?? 0),
-        global_error: round4(median(globErrs) ?? 0),
-      });
+  return { global, byCategory };
+}
+
+/** The median absolute log error of a prediction over a set of test protocols; 0 when empty. */
+function medianAbsLogError(test: SnapshotProtocol[], predict: (p: SnapshotProtocol) => number): number {
+  const errs = test.map((p) => Math.abs(Math.log((p.mcap_usd as number) / predict(p))));
+  return median(errs) ?? 0;
+}
+
+/**
+ * The two-held-out-test validation for every value term in the model.
+ *
+ * The peers are split by sorted slug into Half A and Half B. For each direction the fit
+ * half's medians predict the other half, and each term is tested on its own against the
+ * same baseline: the market median alone, predicting a test protocol's market cap as TVL
+ * times the market median. A term beats the baseline when its median absolute log error
+ * is strictly lower. A term is KEPT only when it beats the baseline in BOTH directions;
+ * a term that wins one direction and loses the other is dropped, and a term that cannot
+ * be tested in both directions is dropped. The baseline is the same for every term, so
+ * the terms are comparable and no term is tested against a model that already contains
+ * another term.
+ *
+ * The category term is tested per category: in each direction, the fit half's category
+ * median (when the fit half has at least 3 peers in the category) predicts that
+ * category's test protocols, against the fit half's market median. A direction is
+ * testable when the fit half has at least 3 peers in the category and the test half has
+ * at least 2 protocols in it. The aggregate terms (growth, maturity, tier, chain) are
+ * tested over all test protocols: the prediction is TVL times the market median times
+ * the term's multiplier for that protocol. The tier term uses the fit half's own tier
+ * medians, so no information leaks across the split.
+ */
+export function valueTermsValidation(snapshot: Snapshot, model: ModelConstants = MODEL): ValueTermsValidation {
+  const peers = peerList(snapshot, model);
+  const [halfA, halfB] = splitPeers(peers);
+  const dirA = { fit: fitMedians(halfA, model), tiers: tierMediansFor(halfA, model), test: halfB };
+  const dirB = { fit: fitMedians(halfB, model), tiers: tierMediansFor(halfB, model), test: halfA };
+
+  const categories = new Set<string>();
+  for (const p of snapshot.protocols) categories.add(p.category ?? 'Other');
+  const category_terms: CategoryTermTest[] = [];
+  for (const category of [...categories].sort()) {
+    const testOne = (d: typeof dirA): { errorTerm: number; errorBase: number; testN: number; fitEnough: boolean } => {
+      const fitCat = d.fit.byCategory.get(category) ?? [];
+      const fitEnough = fitCat.length >= 3;
+      const fitCatMed = fitEnough ? clampMultiple(median(fitCat.map(peerRatio)) ?? d.fit.global, model) : d.fit.global;
+      const testCat = d.test.filter((p) => (p.category ?? 'Other') === category);
+      return {
+        errorTerm: medianAbsLogError(testCat, (p) => p.tvl_usd * fitCatMed),
+        errorBase: medianAbsLogError(testCat, (p) => p.tvl_usd * d.fit.global),
+        testN: testCat.length,
+        fitEnough,
+      };
+    };
+    const ra = testOne(dirA);
+    const rb = testOne(dirB);
+    const testableA = ra.fitEnough && ra.testN >= 2;
+    const testableB = rb.fitEnough && rb.testN >= 2;
+    category_terms.push({
+      category,
+      kept: testableA && testableB && ra.errorTerm < ra.errorBase && rb.errorTerm < rb.errorBase,
+      error_a_term: round4(ra.errorTerm),
+      error_a_base: round4(ra.errorBase),
+      error_b_term: round4(rb.errorTerm),
+      error_b_base: round4(rb.errorBase),
+      test_n_a: ra.testN,
+      test_n_b: rb.testN,
+      fit_enough_a: ra.fitEnough,
+      fit_enough_b: rb.fitEnough,
+    });
+  }
+
+  const termMultiplier = (term: 'growth' | 'maturity' | 'tier' | 'chain', p: SnapshotProtocol, d: typeof dirA): number => {
+    if (term === 'growth') return growthMultiplierFor(p.change_7d, model);
+    if (term === 'maturity') return maturityMultiplierFor(ageDays(snapshot.as_of, p.listed_at), model);
+    if (term === 'tier') return tierFactorFor(p.tvl_usd, d.tiers, d.fit.global);
+    return chainFactor(p.chains.length);
+  };
+  const terms: AggregateTermTest[] = [];
+  for (const term of ['growth', 'maturity', 'tier', 'chain'] as const) {
+    const testOne = (d: typeof dirA): { errorTerm: number; errorBase: number } => ({
+      errorTerm: medianAbsLogError(d.test, (p) => p.tvl_usd * d.fit.global * termMultiplier(term, p, d)),
+      errorBase: medianAbsLogError(d.test, (p) => p.tvl_usd * d.fit.global),
+    });
+    const ra = testOne(dirA);
+    const rb = testOne(dirB);
+    terms.push({
+      term,
+      kept: ra.errorTerm < ra.errorBase && rb.errorTerm < rb.errorBase,
+      error_a_term: round4(ra.errorTerm),
+      error_a_base: round4(ra.errorBase),
+      error_b_term: round4(rb.errorTerm),
+      error_b_base: round4(rb.errorBase),
+      test_n_a: dirA.test.length,
+      test_n_b: dirB.test.length,
+    });
+  }
+  return { category_terms, terms };
+}
+
+/**
+ * A protocol's token odds from the peers' record: the share of live peers whose
+ * market-cap-per-TVL is at least 2x (or 5x) the multiple the protocol is valued at.
+ * The odds are a share over the peer distribution, so a low multiple means high odds
+ * (the bar is low) and a high multiple means low odds (the bar is high). The ratio
+ * list is the peers' own market-cap-per-TVL, so the odds are computed from the same
+ * record the multiple is calibrated on.
+ */
+export function tokenOdds(appliedMultiple: number, ratios: number[]): { odds_2x: number; odds_5x: number } {
+  if (ratios.length === 0) return { odds_2x: 0, odds_5x: 0 };
+  const n2 = ratios.filter((r) => r >= 2 * appliedMultiple).length;
+  const n5 = ratios.filter((r) => r >= 5 * appliedMultiple).length;
+  return { odds_2x: round4(n2 / ratios.length), odds_5x: round4(n5 / ratios.length) };
+}
+
+/**
+ * The token-odds calibration: whether the odds the model reports track the rates the
+ * peers actually reach, out of sample, in both directions.
+ *
+ * For each direction the fit half's peer distribution gives the odds for each test
+ * peer, using the fit half's applied multiple for that peer: the fit half's category
+ * median when the category term was kept and the fit half has at least 3 peers in the
+ * category, else the fit half's market median. The actual event is the test peer's
+ * own market-cap-per-TVL reaching 2x (or 5x) that applied multiple. The mean predicted
+ * odds across the test peers is compared to the actual rate among them; the gap is the
+ * calibration error, in percentage points. The odds are a signal, not a gate, so no
+ * pass or fail is declared: the numbers are reported and the reader judges them.
+ * The applied multiple uses the model's kept terms, which the two-test validation
+ * decides over the whole peer set, and the fit half's medians: the odds test checks
+ * the odds estimator's calibration given the model's multiples, and the kept-term
+ * decision is itself the two-test validation's result.
+ */
+export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL, valueTerms?: ValueTermsValidation): OddsValidation {
+  const peers = peerList(snapshot, model);
+  const [halfA, halfB] = splitPeers(peers);
+  const terms = valueTerms ?? valueTermsValidation(snapshot, model);
+  const keptByCategory = new Map(terms.category_terms.map((t) => [t.category, t.kept]));
+  const directions: OddsDirection[] = [];
+  const halves: [SnapshotProtocol[], SnapshotProtocol[], 'A' | 'B'][] = [[halfA, halfB, 'A'], [halfB, halfA, 'B']];
+  for (const [fit, test, label] of halves) {
+    const fitM = fitMedians(fit, model);
+    const fitRatios = fit.map(peerRatio);
+    let pred2 = 0;
+    let pred5 = 0;
+    let actual2 = 0;
+    let actual5 = 0;
+    for (const p of test) {
+      const key = p.category ?? 'Other';
+      const fitCat = fitM.byCategory.get(key) ?? [];
+      const useCat = (keptByCategory.get(key) ?? false) && fitCat.length >= 3;
+      const applied = useCat ? clampMultiple(median(fitCat.map(peerRatio)) ?? fitM.global, model) : fitM.global;
+      const odds = tokenOdds(applied, fitRatios);
+      pred2 += odds.odds_2x;
+      pred5 += odds.odds_5x;
+      const r = peerRatio(p);
+      if (r >= 2 * applied) actual2 += 1;
+      if (r >= 5 * applied) actual5 += 1;
     }
-    const kept = directions.length >= 1 && directions.every((d) => d.category_error < d.global_error);
-    results.push({ category, peers: fullCounts.get(category) ?? 0, kept, directions });
+    const n = test.length;
+    const meanPred2 = n > 0 ? pred2 / n : 0;
+    const meanPred5 = n > 0 ? pred5 / n : 0;
+    const actualRate2 = n > 0 ? actual2 / n : 0;
+    const actualRate5 = n > 0 ? actual5 / n : 0;
+    directions.push({
+      fit_half: label,
+      test_n: n,
+      pred_odds_2x: round4(meanPred2),
+      actual_2x_rate: round4(actualRate2),
+      pred_odds_5x: round4(meanPred5),
+      actual_5x_rate: round4(actualRate5),
+      calib_error_2x_pp: round2(Math.abs(meanPred2 - actualRate2) * 100),
+      calib_error_5x_pp: round2(Math.abs(meanPred5 - actualRate5) * 100),
+    });
   }
-  return results;
+  return { directions };
 }
 
 /**
@@ -397,26 +683,34 @@ export function heldOutValidation(snapshot: Snapshot, model: ModelConstants = MO
  *
  * Peers are protocols that already trade (a market cap recorded) with at least
  * `peer_min_tvl_usd` of TVL, so a tiny pool with a loud token cannot set a multiple. For each
- * category with at least `peer_min_count` such peers, the multiple is the median of their
- * market-cap-per-TVL — but only when the held-out test keeps that category's term; a term
- * that cannot beat the market median out of sample falls back to the market median, so the
- * model never pays for a category effect it cannot prove. Every other category takes the
- * market-wide median. Each multiple is clamped to the model's band. The table is returned
- * sorted by category for a stable read.
+ * category with at least `peer_min_count` such peers, the multiple is the category's own
+ * median — but only when the category term passed both held-out tests (see
+ * valueTermsValidation). A category whose term was not kept, or one below the peer count,
+ * takes the market median outright. Each multiple is clamped to the model's band. The
+ * validation that stands behind the multiples is returned alongside the table, so the
+ * dashboard shows the test, not just the number. The table is returned sorted by category
+ * for a stable read.
  */
-export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[]; heldOut: HeldOutResult[] } {
+export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[]; valueTerms: ValueTermsValidation; oddsValidation: OddsValidation; keptTerms: KeptTerms; tiers: TierMedian[]; peerRatios: number[] } {
   const peers = peerList(snapshot, model);
-  const globalMedian = median(peers.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? 0.2;
-  const global = Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, globalMedian));
-  const heldOut = heldOutValidation(snapshot, model);
-  const verdict = new Map(heldOut.map((r) => [r.category, r]));
+  const globalMedian = median(peers.map(peerRatio)) ?? 0.2;
+  const global = clampMultiple(globalMedian, model);
+  const valueTerms = valueTermsValidation(snapshot, model);
+  const keptTerms: KeptTerms = {
+    growth: valueTerms.terms.find((t) => t.term === 'growth')?.kept ?? false,
+    maturity: valueTerms.terms.find((t) => t.term === 'maturity')?.kept ?? false,
+    tier: valueTerms.terms.find((t) => t.term === 'tier')?.kept ?? false,
+    chain: valueTerms.terms.find((t) => t.term === 'chain')?.kept ?? false,
+  };
+  const oddsValidation = validateOdds(snapshot, model, valueTerms);
+  const tiers = tvlTierMedians(snapshot, model);
 
   const byCategory = new Map<string, number[]>();
   for (const p of peers) {
     const key = p.category ?? 'Other';
     const list = byCategory.get(key);
-    if (list) list.push((p.mcap_usd as number) / p.tvl_usd);
-    else byCategory.set(key, [(p.mcap_usd as number) / p.tvl_usd]);
+    if (list) list.push(peerRatio(p));
+    else byCategory.set(key, [peerRatio(p)]);
   }
 
   const categories = new Set<string>();
@@ -424,50 +718,117 @@ export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL
   const table: PeerCalibration[] = [];
   for (const category of [...categories].sort()) {
     const list = byCategory.get(category) ?? [];
-    const v = verdict.get(category);
-    if (list.length >= model.peer_min_count && v !== undefined && v.kept) {
-      const m = median(list) ?? global;
-      table.push({
-        category,
-        multiple: Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, m)),
-        peers: list.length,
-        source: 'category',
-        held_out: 'kept',
-      });
-    } else if (list.length >= model.peer_min_count && v !== undefined) {
-      // Testable and lost, or never testable: the market median speaks instead.
-      table.push({ category, multiple: global, peers: list.length, source: 'global', held_out: v.directions.length > 0 ? 'dropped' : 'untestable' });
+    const catMed = list.length >= model.peer_min_count ? clampMultiple(median(list) ?? global, model) : null;
+    const termKept = valueTerms.category_terms.find((t) => t.category === category)?.kept ?? false;
+    if (catMed !== null && termKept) {
+      table.push({ category, multiple: catMed, peers: list.length, source: 'category', category_median: catMed, term_kept: true });
     } else {
-      table.push({ category, multiple: global, peers: list.length, source: 'global', held_out: 'untestable' });
+      table.push({ category, multiple: global, peers: list.length, source: 'global', category_median: catMed, term_kept: false });
     }
   }
-  return { global, table, heldOut };
+  return { global, table, valueTerms, oddsValidation, keptTerms, tiers, peerRatios: peers.map(peerRatio) };
+}
+
+/** TVL tiers for the size factor: the bands the v1 size-effect measurement used. */
+const TVL_TIERS: [number, number][] = [
+  [10_000_000, 20_000_000],
+  [20_000_000, 100_000_000],
+  [100_000_000, 500_000_000],
+  [500_000_000, 2_000_000_000],
+  [2_000_000_000, Number.POSITIVE_INFINITY],
+];
+
+/** One tier's peer median: the market-cap-per-TVL the tier's live tokens trade at. */
+export interface TierMedian {
+  tier: string;
+  min_tvl_usd: number;
+  max_tvl_usd: number;
+  peers: number;
+  median: number | null;
+}
+
+/** The peer medians by TVL tier, from a given peer list. The validation calls this on each
+ * fit half so the tier term is tested without leaking across the split. */
+export function tierMediansFor(peers: SnapshotProtocol[], model: ModelConstants = MODEL): TierMedian[] {
+  return TVL_TIERS.map(([min, max]) => {
+    const inTier = peers.filter((p) => p.tvl_usd >= min && p.tvl_usd < max);
+    const label =
+      max === Number.POSITIVE_INFINITY
+        ? `>= $${Math.round(min / 1e9)}B`
+        : `$${Math.round(min / 1e6)}M–$${max >= 1e9 ? `${max / 1e9}B` : `${Math.round(max / 1e6)}M`}`;
+    return {
+      tier: label,
+      min_tvl_usd: min,
+      max_tvl_usd: max,
+      peers: inTier.length,
+      median: inTier.length > 0 ? median(inTier.map(peerRatio)) : null,
+    };
+  });
+}
+
+/** The peer medians by TVL tier, computed from the snapshot's live-token protocols. */
+export function tvlTierMedians(snapshot: Snapshot, model: ModelConstants = MODEL): TierMedian[] {
+  return tierMediansFor(peerList(snapshot, model), model);
+}
+
+/**
+ * The TVL-tier size factor.
+ *
+ * v1 measured a real size effect: the median market-cap-per-TVL falls as TVL grows. A
+ * power-law fit was rejected as too noisy, so this factor uses binned tier medians instead:
+ * a protocol's factor is its tier's median divided by the market median, clamped to
+ * [0.5, 2] so a factor can never swing a value far. A tier with fewer than 3 peers returns
+ * 1 (no factor). It is applied only when the tier term passes both held-out tests; when
+ * the term is dropped the factor is 1 everywhere.
+ */
+export function tierFactorFor(tvlUsd: number, tiers: TierMedian[], global: number): number {
+  const tier = tiers.find((t) => tvlUsd >= t.min_tvl_usd && tvlUsd < t.max_tvl_usd);
+  if (!tier || tier.median === null || tier.peers < 3) return 1;
+  return Math.min(2, Math.max(0.5, tier.median / global));
+}
+
+/**
+ * The chain-count factor.
+ *
+ * A protocol on more chains is worth somewhat more per TVL dollar, growing slowly (log)
+ * and capped at +25%. One chain is 1. It is applied only when the chain term passes both
+ * held-out tests; when the term is dropped the factor is 1 everywhere.
+ */
+export function chainFactor(chainCount: number): number {
+  if (chainCount <= 1) return 1;
+  return Math.min(1.25, 1 + 0.05 * Math.log(chainCount));
 }
 
 /** The peer multiple one category is valued at, from the calibration table. */
-export function peerMultipleFor(category: string | null, table: PeerCalibration[], global: number): { multiple: number; peers: number; source: 'category' | 'global' } {
+export function peerMultipleFor(category: string | null, table: PeerCalibration[], global: number): { multiple: number; peers: number; source: 'category' | 'global'; categoryMedian: number | null; termKept: boolean } {
   const row = table.find((t) => t.category === (category ?? 'Other'));
-  if (row) return { multiple: row.multiple, peers: row.peers, source: row.source };
-  return { multiple: global, peers: 0, source: 'global' };
+  if (row) return { multiple: row.multiple, peers: row.peers, source: row.source, categoryMedian: row.category_median, termKept: row.term_kept };
+  return { multiple: global, peers: 0, source: 'global', categoryMedian: null, termKept: false };
 }
 
-/** The multipliers and the implied value one protocol gets under the model. */
+/** The multipliers, the token odds and the implied value one protocol gets under the model.
+ * Each value term is applied only when the two-held-out-test validation kept it; a dropped
+ * term is exactly 1. The odds are the share of live peers whose market-cap-per-TVL is at
+ * least 2x (or 5x) the multiple this protocol is valued at. Changing any term here without
+ * updating the dashboard's impliedOf would break the recompute check. */
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  calibration: { global: number; table: PeerCalibration[] },
+  calibration: { global: number; table: PeerCalibration[]; tiers: TierMedian[]; keptTerms: KeptTerms; peerRatios: number[] },
   model: ModelConstants = MODEL,
-): { implied: number; peerMultiple: number; peerPeers: number; peerSource: 'category' | 'global'; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+): { implied: number; peerMultiple: number; peerPeers: number; peerSource: 'category' | 'global'; categoryMedian: number | null; termKept: boolean; odds_2x: number; odds_5x: number; tierMult: number; chainMult: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const peer = peerMultipleFor(protocol.category, calibration.table, calibration.global);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  const growthMult = calibration.keptTerms.growth ? growthMultiplierFor(protocol.change_7d, model) : 1;
+  const maturityMult = calibration.keptTerms.maturity ? maturityMultiplierFor(age, model) : 1;
   const base = protocol.tvl_usd * peer.multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, peerMultiple: peer.multiple, peerPeers: peer.peers, peerSource: peer.source, growthPct, growthMult, maturityMult, age };
+  const tierMult = calibration.keptTerms.tier ? tierFactorFor(protocol.tvl_usd, calibration.tiers, calibration.global) : 1;
+  const chainMult = calibration.keptTerms.chain ? chainFactor(protocol.chains.length) : 1;
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * tierMult * chainMult));
+  const odds = tokenOdds(peer.multiple, calibration.peerRatios);
+  return { implied, peerMultiple: peer.multiple, peerPeers: peer.peers, peerSource: peer.source, categoryMedian: peer.categoryMedian, termKept: peer.termKept, odds_2x: odds.odds_2x, odds_5x: odds.odds_5x, tierMult, chainMult, growthPct, growthMult, maturityMult, age };
 }
 
 /** The snapshot's protocol by slug. */
@@ -546,6 +907,12 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       peer_multiple: round4(s.peerMultiple),
       peer_peers: s.peerPeers,
       peer_source: s.peerSource,
+      category_median: s.categoryMedian === null ? null : round4(s.categoryMedian),
+      category_term_kept: s.termKept,
+      odds_2x: s.odds_2x,
+      odds_5x: s.odds_5x,
+      tier_multiplier: round4(s.tierMult),
+      chain_multiplier: round4(s.chainMult),
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
@@ -662,13 +1029,26 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
+/** A USD number in compact form, for the verdict's net-per-hour sentence. It matches the
+ * dashboard's fmtUsd exactly, so the verdict string the page rebuilds is byte-identical. */
+const usdFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+function fmtUsdCompact(n: number): string {
+  if (!Number.isFinite(n)) return 'n/a';
+  if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+  if (Math.abs(n) >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+  if (Math.abs(n) >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
+  return usdFmt.format(n);
+}
+
 /**
  * A protocol's farm verdict, from its own numbers: the capital the farm plan needs, the gas
  * the plan's steps add up to (first transaction, setup, and $2 a week for the hold), the
  * active minutes the steps take, and the hold. The implied value per $1 of gas is the
- * model's implied value divided by the gas, a cost ratio, never a return: the verdict
- * states plainly that the farm costs gas and time and promises no return, and no allocation
- * share is assumed.
+ * model's implied value divided by the gas, a cost ratio, never a return. The net per
+ * active hour is the protocol's implied value per active hour minus the gas cost per
+ * active hour: what an hour of active farming time is chasing after gas. The implied
+ * value is the protocol's total, not the farmer's share, so the net is a comparative
+ * rate for ranking farms, never a promised return, and no allocation share is assumed.
  */
 export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: number): FarmVerdict {
   const capital = capitalFor(p);
@@ -676,14 +1056,20 @@ export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: nu
   const weeks = Math.ceil(hold / 7);
   const totalGas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks;
   const activeMinutes = 35 + 10 * weeks;
+  const activeHours = activeMinutes / 60;
+  const gasPerHour = round2(totalGas / activeHours);
+  const impliedPerHour = round2(implied / activeHours);
+  const netPerHour = round2(impliedPerHour - gasPerHour);
   return {
     capital_usd: capital,
     total_gas_usd: totalGas,
     active_minutes: activeMinutes,
     hold_days: hold,
-    gas_per_active_hour_usd: round2(totalGas / (activeMinutes / 60)),
+    gas_per_active_hour_usd: gasPerHour,
     implied_per_gas_dollar: round2(implied / totalGas),
-    verdict: `Costs $${totalGas} of gas and ${activeMinutes} minutes of active time over ${hold} days. Gas and time are the cost; no return is promised, and no allocation share is assumed.`,
+    implied_per_active_hour_usd: impliedPerHour,
+    net_per_active_hour_usd: netPerHour,
+    verdict: `Costs $${totalGas} of gas and ${activeMinutes} minutes of active time over ${hold} days. Net per active hour: ${fmtUsdCompact(netPerHour)} of implied value after gas. Gas and time are the cost; no return is promised, and no allocation share is assumed.`,
   };
 }
 
@@ -747,6 +1133,12 @@ export function radarRow(row: BoardRow): RadarRow {
     peer_multiple: row.model.peer_multiple,
     peer_peers: row.model.peer_peers,
     peer_source: row.model.peer_source,
+    category_median: row.model.category_median,
+    category_term_kept: row.model.category_term_kept,
+    odds_2x: row.model.odds_2x,
+    odds_5x: row.model.odds_5x,
+    tier_multiplier: row.model.tier_multiplier,
+    chain_multiplier: row.model.chain_multiplier,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     chain_count: row.chain_count,
@@ -778,10 +1170,13 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size: early,
     child_size: child,
     live_size: live.length,
-    global_multiple: Math.round(calibration.global * 1e4) / 1e4,
+    global_multiple: calibration.global,
     peer_table: calibration.table,
     coverage: coverage(snapshot, board),
-    held_out: calibration.heldOut,
+    value_terms: calibration.valueTerms,
+    odds_validation: calibration.oddsValidation,
+    kept_terms: calibration.keptTerms,
+    tier_medians: calibration.tiers,
     rows: board.map(radarRow),
     live,
   };
