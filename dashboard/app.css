@@ -8,7 +8,7 @@
   --panel-3: #202020;
   --line: #262626;
   --line-2: #333333;
-  --text: #e8eef4;
+  --text: #ededed;
   --muted: #9a9a9a;
   --faint: #6e6e6e;
   --gold: #f5b83d;
@@ -271,7 +271,7 @@ dialog.detail {
   overflow: auto;
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
 }
-dialog.detail::backdrop { background: rgba(4, 7, 10, 0.72); }
+dialog.detail::backdrop { background: rgba(11, 11, 12, 0.72); }
 .detail-inner { padding: 22px 24px 24px; }
 .detail-head { display: flex; gap: 16px; align-items: flex-start; }
 .detail-head .rank-badge { margin-top: 3px; }
