@@ -236,6 +236,15 @@ td.num { text-align: right; white-space: nowrap; }
 .chip.pre { color: var(--gold); border: 1px solid var(--gold-dim); background: rgba(245, 184, 61, 0.08); }
 .chip.live { color: var(--green); border: 1px solid #1d5c3f; background: rgba(52, 211, 153, 0.08); }
 .chip.watch { color: var(--blue); border: 1px solid #274a6b; background: rgba(108, 179, 245, 0.08); margin-left: 6px; }
+.chip.child { color: var(--text); border: 1px solid var(--line-2); background: var(--panel-3); margin-left: 6px; }
+
+/* ---- integrity strip ---- */
+.integrity {
+  margin: 16px 0 6px; padding: 12px 14px;
+  background: var(--panel); border: 1px solid var(--line-2); border-left: 3px solid var(--gold);
+  border-radius: 8px; color: var(--muted); font-size: 13.5px; line-height: 1.6;
+}
+.integrity b { color: var(--text); }
 .empty { padding: 44px 24px; text-align: center; }
 .empty h2 { margin: 0 0 6px; font-size: 19px; }
 .empty p { margin: 0 0 16px; color: var(--muted); }
@@ -265,6 +274,7 @@ td.num { text-align: right; white-space: nowrap; }
 }
 .formula .gold { color: var(--gold); }
 .peer-table { margin-top: 14px; }
+.peer-table h3 { margin: 18px 0 8px; font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
 .peer-table table { font-size: 13.5px; }
 .peer-table td, .peer-table th { padding: 8px 12px; }
 .note {
