@@ -28,10 +28,21 @@
 // protocols share the category). They do NOT enter the formula: they help a reader judge a row,
 // they never change its implied value. The formula is unchanged from radar-peer-1.
 //
+// radar-peer-3 adds the coverage the leaders show and the validation they run. The board now
+// ranks every rankable pre-token protocol, including the 20 child products at or above the floor
+// that the watchlist leaves out because DefiLlama records them as a product of a parent; each is
+// marked CHILD with its parent named. A coverage reconciliation accounts for all 758 protocols in
+// the snapshot, and a held-out test (fit on one half of the peers, test on the other, both ways)
+// decides which category multiples the model may use: a category term is kept only when it beats
+// the market median out of sample in every direction where it can be tested. A farm verdict costs
+// each row's farm in gas and time. The formula is unchanged from radar-peer-1.
+//
 // The board covers every protocol the snapshot's watchlist names, plus every other rankable
 // pre-token protocol below the watchlist floor, strongest implied value first. Live-token
 // protocols are kept apart and shown with the market's own market cap, never mixed into the
 // ranking, because a token that already trades needs no model.
+
+import { PARENT_NAMES } from './parents.ts';
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -86,7 +97,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-peer-2';
+export const MODEL_VERSION = 'radar-peer-3';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 48;
@@ -97,6 +108,8 @@ export interface PeerCalibration {
   multiple: number;
   peers: number;
   source: 'category' | 'global';
+  /** What the held-out test said about this category's own median. */
+  held_out: 'kept' | 'dropped' | 'untestable';
 }
 
 /** A farm step: the action, what it costs, and how long it takes. */
@@ -104,6 +117,48 @@ export interface FarmStep {
   text: string;
   cost: string;
   time: string;
+}
+
+/** A farm's cost verdict: what the farm costs in money and time, and what it does not promise. */
+export interface FarmVerdict {
+  capital_usd: number;
+  total_gas_usd: number;
+  active_minutes: number;
+  hold_days: number;
+  gas_per_active_hour_usd: number;
+  implied_per_gas_dollar: number;
+  verdict: string;
+}
+
+/** One direction of the held-out test for a category. */
+export interface HeldOutDirection {
+  fit_half: 'A' | 'B';
+  test_n: number;
+  category_error: number;
+  global_error: number;
+}
+
+/** A category's held-out verdict: whether its own median beats the market median out of sample. */
+export interface HeldOutResult {
+  category: string;
+  peers: number;
+  kept: boolean;
+  directions: HeldOutDirection[];
+}
+
+/** One bucket of the coverage reconciliation: every protocol in the snapshot, in exactly one. */
+export interface CoverageBucket {
+  bucket: 'ranked' | 'live-token' | 'set-aside';
+  label: string;
+  count: number;
+  tvl_usd: number;
+}
+
+/** The coverage reconciliation: all 758 protocols accounted for, with their TVL summing. */
+export interface Coverage {
+  total: number;
+  total_tvl_usd: number;
+  buckets: CoverageBucket[];
 }
 
 /** One row of board.json: the ranked board's row. */
@@ -137,6 +192,11 @@ export interface BoardRow {
     age_days: number | null;
   };
   farm_steps: string[];
+  /** New in radar-peer-3: a child product's parent, from the fresh DefiLlama fetch (annotation only). */
+  child: boolean;
+  parent_name: string | null;
+  /** New in radar-peer-3: the farm's cost verdict, computed from this row's own numbers. */
+  farm_verdict: FarmVerdict;
 }
 
 /** The dashboard's compact view of one row, with farm plans generated in the page. */
@@ -162,6 +222,10 @@ export interface RadarRow {
   category_share: number;
   category_tvl_rank: number;
   category_count: number;
+  /** New in radar-peer-3: a child product's parent, and the farm's cost verdict. */
+  child: boolean;
+  parent_name: string | null;
+  farm_verdict: FarmVerdict;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value. */
@@ -186,9 +250,13 @@ export interface RadarData {
   watchlist_size: number;
   board_size: number;
   early_size: number;
+  child_size: number;
   live_size: number;
   global_multiple: number;
   peer_table: PeerCalibration[];
+  /** New in radar-peer-3: the coverage reconciliation and the held-out verdicts. */
+  coverage: Coverage;
+  held_out: HeldOutResult[];
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -216,6 +284,12 @@ function median(values: number[]): number | null {
   if (sorted.length % 2 === 1) return sorted[mid]!;
   return (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
+
+/** A number rounded to four decimals, for the values the dashboard and the board carry. */
+const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+/** A number rounded to two decimals, for the farm verdict's cost ratios. */
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -260,21 +334,82 @@ export function isRankable(p: SnapshotProtocol): boolean {
   return true;
 }
 
+/** The live-token protocols the model calibrates against: they already trade. */
+function peerList(snapshot: Snapshot, model: ModelConstants): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
+    (p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= model.peer_min_tvl_usd,
+  );
+}
+
+/**
+ * The held-out validation of the category multiples.
+ *
+ * The peers are split deterministically by sorted slug, alternating into Half A and Half B.
+ * For each direction the category median (at least 3 peers in the fit half) and the global
+ * median are computed on the fit half only, each test protocol's market cap is predicted as
+ * TVL times the multiple, and the median absolute log error of the category multiple is
+ * compared with the global median's on the same test protocols (at least 2 in the category).
+ * A category term is KEPT only when its error beats the global median in every direction
+ * where it is testable, and it is testable in at least one direction. A category that never
+ * validates is not used: with only a handful of peers, a median that cannot prove itself
+ * out of sample does not set a whole category's value.
+ */
+export function heldOutValidation(snapshot: Snapshot, model: ModelConstants = MODEL): HeldOutResult[] {
+  const peers = peerList(snapshot, model);
+  const sorted = peers.slice().sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const halfA: SnapshotProtocol[] = [];
+  const halfB: SnapshotProtocol[] = [];
+  sorted.forEach((p, i) => (i % 2 === 0 ? halfA : halfB).push(p));
+  const clampMult = (n: number): number => Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, n));
+  const fullCounts = new Map<string, number>();
+  for (const p of peers) {
+    const key = p.category ?? 'Other';
+    fullCounts.set(key, (fullCounts.get(key) ?? 0) + 1);
+  }
+  const categories = [...fullCounts.entries()].filter(([, n]) => n >= model.peer_min_count).map(([c]) => c).sort();
+  const results: HeldOutResult[] = [];
+  for (const category of categories) {
+    const directions: HeldOutDirection[] = [];
+    const halves: [SnapshotProtocol[], SnapshotProtocol[], 'A' | 'B'][] = [[halfA, halfB, 'A'], [halfB, halfA, 'B']];
+    for (const [fit, test, label] of halves) {
+      const fitCat = fit.filter((p) => (p.category ?? 'Other') === category);
+      const testCat = test.filter((p) => (p.category ?? 'Other') === category);
+      if (fitCat.length < 3 || testCat.length < 2) continue;
+      const fitGlobal = clampMult(median(fit.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? 0.2);
+      const fitCatMed = clampMult(median(fitCat.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? fitGlobal);
+      const catErrs = testCat.map((p) => Math.abs(Math.log((p.mcap_usd as number) / (p.tvl_usd * fitCatMed))));
+      const globErrs = testCat.map((p) => Math.abs(Math.log((p.mcap_usd as number) / (p.tvl_usd * fitGlobal))));
+      directions.push({
+        fit_half: label,
+        test_n: testCat.length,
+        category_error: round4(median(catErrs) ?? 0),
+        global_error: round4(median(globErrs) ?? 0),
+      });
+    }
+    const kept = directions.length >= 1 && directions.every((d) => d.category_error < d.global_error);
+    results.push({ category, peers: fullCounts.get(category) ?? 0, kept, directions });
+  }
+  return results;
+}
+
 /**
  * The peer calibration, computed from the snapshot's live-token protocols at run time.
  *
  * Peers are protocols that already trade (a market cap recorded) with at least
  * `peer_min_tvl_usd` of TVL, so a tiny pool with a loud token cannot set a multiple. For each
  * category with at least `peer_min_count` such peers, the multiple is the median of their
- * market-cap-per-TVL; every other category takes the market-wide median. Each multiple is
- * clamped to the model's band. The table is returned sorted by category for a stable read.
+ * market-cap-per-TVL — but only when the held-out test keeps that category's term; a term
+ * that cannot beat the market median out of sample falls back to the market median, so the
+ * model never pays for a category effect it cannot prove. Every other category takes the
+ * market-wide median. Each multiple is clamped to the model's band. The table is returned
+ * sorted by category for a stable read.
  */
-export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[] } {
-  const peers = snapshot.protocols.filter(
-    (p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd >= model.peer_min_tvl_usd,
-  );
+export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[]; heldOut: HeldOutResult[] } {
+  const peers = peerList(snapshot, model);
   const globalMedian = median(peers.map((p) => (p.mcap_usd as number) / p.tvl_usd)) ?? 0.2;
   const global = Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, globalMedian));
+  const heldOut = heldOutValidation(snapshot, model);
+  const verdict = new Map(heldOut.map((r) => [r.category, r]));
 
   const byCategory = new Map<string, number[]>();
   for (const p of peers) {
@@ -289,19 +424,24 @@ export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL
   const table: PeerCalibration[] = [];
   for (const category of [...categories].sort()) {
     const list = byCategory.get(category) ?? [];
-    if (list.length >= model.peer_min_count) {
+    const v = verdict.get(category);
+    if (list.length >= model.peer_min_count && v !== undefined && v.kept) {
       const m = median(list) ?? global;
       table.push({
         category,
         multiple: Math.min(model.peer_multiple_cap, Math.max(model.peer_multiple_floor, m)),
         peers: list.length,
         source: 'category',
+        held_out: 'kept',
       });
+    } else if (list.length >= model.peer_min_count && v !== undefined) {
+      // Testable and lost, or never testable: the market median speaks instead.
+      table.push({ category, multiple: global, peers: list.length, source: 'global', held_out: v.directions.length > 0 ? 'dropped' : 'untestable' });
     } else {
-      table.push({ category, multiple: global, peers: list.length, source: 'global' });
+      table.push({ category, multiple: global, peers: list.length, source: 'global', held_out: 'untestable' });
     }
   }
-  return { global, table };
+  return { global, table, heldOut };
 }
 
 /** The peer multiple one category is valued at, from the calibration table. */
@@ -334,8 +474,6 @@ export function impliedValue(
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
-
-const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
@@ -370,6 +508,15 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   for (const p of early) chosen.set(p.slug, p);
+  // The child products: rankable pre-token protocols at or above the floor that the watchlist
+  // leaves out because DefiLlama records them as a product of a parent. The watchlist is a
+  // floor, never a ceiling, and each is marked CHILD with its parent named, so no reader
+  // mistakes a product for a standalone launch.
+  const children = snapshot.protocols
+    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd >= snapshot.floor_usd)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  for (const p of children) chosen.set(p.slug, p);
+  const childSlugs = new Set(children.map((p) => p.slug));
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, calibration, model);
@@ -405,6 +552,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       age_days: s.age,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
+    child: childSlugs.has(s.p.slug),
+    parent_name: childSlugs.has(s.p.slug) ? (PARENT_NAMES[s.p.slug] ?? null) : null,
+    farm_verdict: farmVerdict(s.p, s.age, s.implied),
   }));
 }
 
@@ -512,6 +662,57 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
+/**
+ * A protocol's farm verdict, from its own numbers: the capital the farm plan needs, the gas
+ * the plan's steps add up to (first transaction, setup, and $2 a week for the hold), the
+ * active minutes the steps take, and the hold. The implied value per $1 of gas is the
+ * model's implied value divided by the gas, a cost ratio, never a return: the verdict
+ * states plainly that the farm costs gas and time and promises no return, and no allocation
+ * share is assumed.
+ */
+export function farmVerdict(p: SnapshotProtocol, age: number | null, implied: number): FarmVerdict {
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const weeks = Math.ceil(hold / 7);
+  const totalGas = 3 + (capital >= 150 ? 8 : 4) + 2 * weeks;
+  const activeMinutes = 35 + 10 * weeks;
+  return {
+    capital_usd: capital,
+    total_gas_usd: totalGas,
+    active_minutes: activeMinutes,
+    hold_days: hold,
+    gas_per_active_hour_usd: round2(totalGas / (activeMinutes / 60)),
+    implied_per_gas_dollar: round2(implied / totalGas),
+    verdict: `Costs $${totalGas} of gas and ${activeMinutes} minutes of active time over ${hold} days. Gas and time are the cost; no return is promised, and no allocation share is assumed.`,
+  };
+}
+
+/**
+ * The coverage reconciliation: every protocol in the snapshot lands in exactly one bucket,
+ * in a fixed priority order. Ranked first (on the board, watchlist or early or child),
+ * then live-token (it records a token, so it already trades), then set-aside (pre-token
+ * but not a launch: a wrapped, staked or bridged product, or a versioned name). The counts
+ * sum to the snapshot's total and the TVL sums to its total.
+ */
+export function coverage(snapshot: Snapshot, board: BoardRow[]): Coverage {
+  const ranked = new Set(board.map((r) => r.slug));
+  const buckets: CoverageBucket[] = [
+    { bucket: 'ranked', label: 'Ranked on the board', count: 0, tvl_usd: 0 },
+    { bucket: 'live-token', label: 'Live token — already trades', count: 0, tvl_usd: 0 },
+    { bucket: 'set-aside', label: 'Set aside — not a launch', count: 0, tvl_usd: 0 },
+  ];
+  for (const p of snapshot.protocols) {
+    const b = ranked.has(p.slug) ? buckets[0]! : !isPreToken(p) ? buckets[1]! : buckets[2]!;
+    b.count += 1;
+    b.tvl_usd += p.tvl_usd;
+  }
+  return {
+    total: snapshot.protocols.length,
+    total_tvl_usd: snapshot.protocols.reduce((s, p) => s + p.tvl_usd, 0),
+    buckets,
+  };
+}
+
 /** The live-token protocols, by market cap, for the dashboard's Live token view. */
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
@@ -552,6 +753,9 @@ export function radarRow(row: BoardRow): RadarRow {
     category_share: row.category_share,
     category_tvl_rank: row.category_tvl_rank,
     category_count: row.category_count,
+    child: row.child,
+    parent_name: row.parent_name,
+    farm_verdict: row.farm_verdict,
   };
 }
 
@@ -560,7 +764,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const calibration = calibratePeers(snapshot, model);
-  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug) && !r.child).length;
+  const child = board.filter((r) => r.child).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -571,9 +776,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,
+    child_size: child,
     live_size: live.length,
     global_multiple: Math.round(calibration.global * 1e4) / 1e4,
     peer_table: calibration.table,
+    coverage: coverage(snapshot, board),
+    held_out: calibration.heldOut,
     rows: board.map(radarRow),
     live,
   };
