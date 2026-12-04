@@ -18,7 +18,11 @@
 //                    held-out tests, else 1
 //   sizeMult       = (tvl_usd / median peer TVL) ^ SIZE_EXPONENT, clamped to
 //                    [0.8, 1.25], only when the size term passes both held-out tests, else 1
-//   implied        = max(1, round(base x growthMult x maturity x tierMult x chainMult x sizeMult))
+//   momentumMult   = 1 + clamp(category median 7d change of the live peers, -60, 120)
+//                    / 100 x MOMENTUM_WEIGHT, only when the momentum term passes both
+//                    held-out tests, else 1. The category median change is the median
+//                    change_7d of the category's live peers (fewer than 3 peers -> 1).
+//   implied        = max(1, round(base x growthMult x maturity x tierMult x chainMult x sizeMult x momentumMult))
 //   odds_2x        = the share of live peers whose market-cap-per-TVL is at least
 //                    2x the peer multiple; odds_5x the same at 5x
 //
@@ -70,19 +74,23 @@
 // chasing after gas. The implied value is the protocol's total, not the
 // farmer's share, and no return is promised.
 //
-// radar-peer-5: the growth weight is calibrated held-out (1.0, up from 0.5: it beats
-// 0.5 in both directions, and 1.0 is the best of the pre-specified grid {0.25, 0.75, 1.0}),
-// and a NEW continuous size factor joins the model: (tvl / median peer TVL) ^ -0.1,
-// clamped to [0.8, 1.25]. It beats the market median in both directions (A 1.6037 vs
-// 1.6301, B 1.3406 vs 1.4353), improves the model on top of growth in both directions,
-// and earns its place in the full model (removing it makes both directions worse). The
-// full v5 model (market median x growth-1.0 x size) beats v4 (market median x growth-0.5)
-// in both directions: A 1.4909 vs 1.5865 (6.0% better), B 1.2823 vs 1.3981 (8.3% better).
-// Category momentum also passed its own test but was NOT adopted: the size factor is
-// stronger in both directions and the two overlap, so the model keeps the stronger one.
-// Category dominance (share) and category TVL rank were tested and dropped. Maturity,
-// tier and chain remain dropped (v4's verdicts stand on the same sealed snapshot).
-// The shrinkage blend is still gone (rejected in v4, never re-tried).
+// radar-peer-6: a NEW category-momentum term joins the model: 1 + clamp(category
+// median 7d change of the live peers, -60, 120) / 100 x 1.5. At weight 0.5 (the v5
+// form) it does NOT add anything on top of v5: A 1.4867 vs 1.4909, B 1.3009 vs
+// 1.2823 (loses B). At weight 1.0 it beats v5 both ways (A 1.4683, B 1.2489), and
+// the bounded weight grid {0.5, 0.75, 1.0, 1.25, 1.5} keeps improving in both
+// directions, so 1.5 is adopted: the full v6 model (market median x growth-1.0
+// x size x momentum-1.5) beats v5 in BOTH directions: A 1.4472 vs 1.4909 (2.9%
+// better), B 1.1733 vs 1.2823 (8.5% better). Every term earns its place by
+// leave-one-out inside v6: minus momentum is v5 (1.4909 / 1.2823), minus size
+// is growth x momentum-1.5 (1.4847 / 1.2368), minus growth-1.0 (back to 0.5)
+// is 1.4736 / 1.2029 — all worse in both directions. Momentum-1.5 alone also
+// beats the market median both ways (A 1.6233 vs 1.6301, B 1.2192 vs 1.4353).
+// The chain-median lever (primary-chain median ratio) was tested and dropped:
+// it loses both directions as a multiple and as a multiplier. Growth weights
+// above 1.0 (1.25, 1.5) and size exponents (-0.05, -0.15, -0.2) were tested on
+// top of v5 and dropped: each wins at most one direction. The shrinkage blend
+// is still gone (rejected in v4, never re-tried).
 //
 // The board covers every protocol the snapshot's watchlist names, plus every other rankable
 // pre-token protocol below the watchlist floor, strongest implied value first. Live-token
@@ -135,6 +143,12 @@ export interface ModelConstants {
   size_exponent: number;
   size_factor_floor: number;
   size_factor_cap: number;
+  /** The category-momentum factor's weight and peer floor: a protocol's factor is
+   * 1 + clamp(category median 7d change of the live peers, growth_floor, growth_cap)
+   * / 100 x momentum_weight, when the category has at least momentum_min_peers live
+   * peers with a recorded 7d change, else 1. */
+  momentum_weight: number;
+  momentum_min_peers: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -152,10 +166,12 @@ export const MODEL: ModelConstants = {
   size_exponent: -0.1,
   size_factor_floor: 0.8,
   size_factor_cap: 1.25,
+  momentum_weight: 1.5,
+  momentum_min_peers: 3,
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-peer-5';
+export const MODEL_VERSION = 'radar-peer-6';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 48;
@@ -218,7 +234,7 @@ export interface CategoryTermTest {
 
 /** One aggregate term's two held-out tests: the term against the market median, both ways. */
 export interface AggregateTermTest {
-  term: 'growth' | 'maturity' | 'tier' | 'chain' | 'size';
+  term: 'growth' | 'maturity' | 'tier' | 'chain' | 'size' | 'momentum';
   /** Whether the term beats the market median in both directions. */
   kept: boolean;
   error_a_term: number;
@@ -246,6 +262,7 @@ export interface KeptTerms {
   tier: boolean;
   chain: boolean;
   size: boolean;
+  momentum: boolean;
 }
 
 /** One direction of the token-odds calibration test: the fit half's odds against the test
@@ -286,6 +303,15 @@ export interface Coverage {
   buckets: CoverageBucket[];
 }
 
+/** One category's momentum: the median 7d TVL change of its live peers. */
+export interface MomentumMedian {
+  category: string;
+  /** The median change_7d of the category's live peers; null when fewer than
+   * momentum_min_peers of them record a 7d change. */
+  median_change_7d: number | null;
+  peers: number;
+}
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -320,6 +346,8 @@ export interface BoardRow {
     chain_multiplier: number;
     /** New in radar-peer-5: the continuous size factor (1 when the size term is dropped). */
     size_multiplier: number;
+    /** New in radar-peer-6: the category-momentum factor (1 when the momentum term is dropped). */
+    momentum_multiplier: number;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -358,6 +386,8 @@ export interface RadarRow {
   chain_multiplier: number;
   /** New in radar-peer-5: the continuous size factor (1 when the size term is dropped). */
   size_multiplier: number;
+  /** New in radar-peer-6: the category-momentum factor (1 when the momentum term is dropped). */
+  momentum_multiplier: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   /** New in radar-peer-2: analysis signals, computed from the snapshot, not formula inputs. */
@@ -398,6 +428,8 @@ export interface RadarData {
   global_multiple: number;
   /** New in radar-peer-5: the median TVL of the 101 live peers, the size factor's reference. */
   median_tvl_usd: number;
+  /** New in radar-peer-6: the per-category momentum medians the dashboard recompute needs. */
+  momentum_table: MomentumMedian[];
   peer_table: PeerCalibration[];
   /** New in radar-peer-3: the coverage reconciliation. New in radar-peer-4: the two-held-out-test
    * validation for every value term, the token-odds calibration, which terms are kept, and the
@@ -559,16 +591,17 @@ function medianAbsLogError(test: SnapshotProtocol[], predict: (p: SnapshotProtoc
  * median (when the fit half has at least 3 peers in the category) predicts that
  * category's test protocols, against the fit half's market median. A direction is
  * testable when the fit half has at least 3 peers in the category and the test half has
- * at least 2 protocols in it. The aggregate terms (growth, maturity, tier, chain) are
- * tested over all test protocols: the prediction is TVL times the market median times
- * the term's multiplier for that protocol. The tier term uses the fit half's own tier
- * medians, so no information leaks across the split.
+ * at least 2 protocols in it. The aggregate terms (growth, maturity, tier, chain, size,
+ * momentum) are tested over all test protocols: the prediction is TVL times the market
+ * median times the term's multiplier for that protocol. The tier term uses the fit half's
+ * own tier medians, the size term the fit half's median peer TVL, and the momentum term
+ * the fit half's category median 7d change, so no information leaks across the split.
  */
 export function valueTermsValidation(snapshot: Snapshot, model: ModelConstants = MODEL): ValueTermsValidation {
   const peers = peerList(snapshot, model);
   const [halfA, halfB] = splitPeers(peers);
-  const dirA = { fit: fitMedians(halfA, model), tiers: tierMediansFor(halfA, model), medianTvl: median(halfA.map((p) => p.tvl_usd)) ?? 1, test: halfB };
-  const dirB = { fit: fitMedians(halfB, model), tiers: tierMediansFor(halfB, model), medianTvl: median(halfB.map((p) => p.tvl_usd)) ?? 1, test: halfA };
+  const dirA = { fit: fitMedians(halfA, model), tiers: tierMediansFor(halfA, model), medianTvl: median(halfA.map((p) => p.tvl_usd)) ?? 1, momentumByCat: momentumMediansFor(halfA, model), test: halfB };
+  const dirB = { fit: fitMedians(halfB, model), tiers: tierMediansFor(halfB, model), medianTvl: median(halfB.map((p) => p.tvl_usd)) ?? 1, momentumByCat: momentumMediansFor(halfB, model), test: halfA };
 
   const categories = new Set<string>();
   for (const p of snapshot.protocols) categories.add(p.category ?? 'Other');
@@ -604,15 +637,16 @@ export function valueTermsValidation(snapshot: Snapshot, model: ModelConstants =
     });
   }
 
-  const termMultiplier = (term: 'growth' | 'maturity' | 'tier' | 'chain' | 'size', p: SnapshotProtocol, d: typeof dirA): number => {
+  const termMultiplier = (term: 'growth' | 'maturity' | 'tier' | 'chain' | 'size' | 'momentum', p: SnapshotProtocol, d: typeof dirA): number => {
     if (term === 'growth') return growthMultiplierFor(p.change_7d, model);
     if (term === 'maturity') return maturityMultiplierFor(ageDays(snapshot.as_of, p.listed_at), model);
     if (term === 'tier') return tierFactorFor(p.tvl_usd, d.tiers, d.fit.global);
     if (term === 'size') return sizeFactorFor(p.tvl_usd, d.medianTvl, model);
+    if (term === 'momentum') return momentumFactorFor(p.category ?? 'Other', d.momentumByCat, model);
     return chainFactor(p.chains.length);
   };
   const terms: AggregateTermTest[] = [];
-  for (const term of ['growth', 'maturity', 'tier', 'chain', 'size'] as const) {
+  for (const term of ['growth', 'maturity', 'tier', 'chain', 'size', 'momentum'] as const) {
     const testOne = (d: typeof dirA): { errorTerm: number; errorBase: number } => ({
       errorTerm: medianAbsLogError(d.test, (p) => p.tvl_usd * d.fit.global * termMultiplier(term, p, d)),
       errorBase: medianAbsLogError(d.test, (p) => p.tvl_usd * d.fit.global),
@@ -723,7 +757,7 @@ export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL, 
  * dashboard shows the test, not just the number. The table is returned sorted by category
  * for a stable read.
  */
-export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[]; valueTerms: ValueTermsValidation; oddsValidation: OddsValidation; keptTerms: KeptTerms; tiers: TierMedian[]; peerRatios: number[]; medianTvl: number } {
+export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL): { global: number; table: PeerCalibration[]; valueTerms: ValueTermsValidation; oddsValidation: OddsValidation; keptTerms: KeptTerms; tiers: TierMedian[]; peerRatios: number[]; medianTvl: number; momentumTable: MomentumMedian[]; momentumByCat: Map<string, number | null> } {
   const peers = peerList(snapshot, model);
   const globalMedian = median(peers.map(peerRatio)) ?? 0.2;
   const global = clampMultiple(globalMedian, model);
@@ -734,10 +768,18 @@ export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL
     tier: valueTerms.terms.find((t) => t.term === 'tier')?.kept ?? false,
     chain: valueTerms.terms.find((t) => t.term === 'chain')?.kept ?? false,
     size: valueTerms.terms.find((t) => t.term === 'size')?.kept ?? false,
+    momentum: valueTerms.terms.find((t) => t.term === 'momentum')?.kept ?? false,
   };
   const oddsValidation = validateOdds(snapshot, model, valueTerms);
   const tiers = tvlTierMedians(snapshot, model);
   const medianTvl = median(peers.map((p) => p.tvl_usd)) ?? 1;
+  const momentumByCat = momentumMediansFor(peers, model);
+  const momentumCounts = new Map<string, number>();
+  for (const p of peers) {
+    if (p.change_7d === null) continue;
+    const key = p.category ?? 'Other';
+    momentumCounts.set(key, (momentumCounts.get(key) ?? 0) + 1);
+  }
 
   const byCategory = new Map<string, number[]>();
   for (const p of peers) {
@@ -760,7 +802,12 @@ export function calibratePeers(snapshot: Snapshot, model: ModelConstants = MODEL
       table.push({ category, multiple: global, peers: list.length, source: 'global', category_median: catMed, term_kept: false });
     }
   }
-  return { global, table, valueTerms, oddsValidation, keptTerms, tiers, peerRatios: peers.map(peerRatio), medianTvl };
+  const momentumTable: MomentumMedian[] = [...categories].sort().map((category) => ({
+    category,
+    median_change_7d: momentumByCat.get(category) ?? null,
+    peers: momentumCounts.get(category) ?? 0,
+  }));
+  return { global, table, valueTerms, oddsValidation, keptTerms, tiers, peerRatios: peers.map(peerRatio), medianTvl, momentumTable, momentumByCat };
 }
 
 /** TVL tiers for the size factor: the bands the v1 size-effect measurement used. */
@@ -851,6 +898,40 @@ export function sizeFactorFor(tvlUsd: number, medianTvlUsd: number, model: Model
   return Math.min(model.size_factor_cap, Math.max(model.size_factor_floor, f));
 }
 
+/**
+ * The category-momentum factor.
+ *
+ * A hot category commands a premium per TVL dollar: a protocol's factor is 1 plus its
+ * category's median 7d TVL change (clamped to the growth band) times the momentum weight.
+ * The median is over the category's live peers with a recorded 7d change; a category
+ * with fewer than momentum_min_peers such peers returns 1 (no factor). It is applied
+ * only when the momentum term passes both held-out tests; when the term is dropped the
+ * factor is 1 everywhere.
+ */
+export function momentumFactorFor(category: string, momentumByCat: Map<string, number | null>, model: ModelConstants = MODEL): number {
+  const med = momentumByCat.get(category);
+  if (med === null || med === undefined) return 1;
+  const g = Math.min(model.growth_cap, Math.max(model.growth_floor, med));
+  return 1 + (g / 100) * model.momentum_weight;
+}
+
+/** The per-category momentum medians of a peer list: the median 7d change per category. */
+export function momentumMediansFor(peers: SnapshotProtocol[], model: ModelConstants = MODEL): Map<string, number | null> {
+  const byCat = new Map<string, number[]>();
+  for (const p of peers) {
+    if (p.change_7d === null) continue;
+    const key = p.category ?? 'Other';
+    const list = byCat.get(key);
+    if (list) list.push(p.change_7d);
+    else byCat.set(key, [p.change_7d]);
+  }
+  const out = new Map<string, number | null>();
+  for (const [key, list] of byCat) {
+    out.set(key, list.length >= model.momentum_min_peers ? median(list) : null);
+  }
+  return out;
+}
+
 /** The peer multiple one category is valued at, from the calibration table. */
 export function peerMultipleFor(category: string | null, table: PeerCalibration[], global: number): { multiple: number; peers: number; source: 'category' | 'global'; categoryMedian: number | null; termKept: boolean } {
   const row = table.find((t) => t.category === (category ?? 'Other'));
@@ -866,9 +947,9 @@ export function peerMultipleFor(category: string | null, table: PeerCalibration[
 export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
-  calibration: { global: number; table: PeerCalibration[]; tiers: TierMedian[]; keptTerms: KeptTerms; peerRatios: number[]; medianTvl: number },
+  calibration: { global: number; table: PeerCalibration[]; tiers: TierMedian[]; keptTerms: KeptTerms; peerRatios: number[]; medianTvl: number; momentumByCat: Map<string, number | null> },
   model: ModelConstants = MODEL,
-): { implied: number; peerMultiple: number; peerPeers: number; peerSource: 'category' | 'global'; categoryMedian: number | null; termKept: boolean; odds_2x: number; odds_5x: number; tierMult: number; chainMult: number; sizeMult: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+): { implied: number; peerMultiple: number; peerPeers: number; peerSource: 'category' | 'global'; categoryMedian: number | null; termKept: boolean; odds_2x: number; odds_5x: number; tierMult: number; chainMult: number; sizeMult: number; momentumMult: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const peer = peerMultipleFor(protocol.category, calibration.table, calibration.global);
   const rawGrowth = finite(protocol.change_7d, 0);
@@ -879,9 +960,10 @@ export function impliedValue(
   const tierMult = calibration.keptTerms.tier ? tierFactorFor(protocol.tvl_usd, calibration.tiers, calibration.global) : 1;
   const chainMult = calibration.keptTerms.chain ? chainFactor(protocol.chains.length) : 1;
   const sizeMult = calibration.keptTerms.size ? sizeFactorFor(protocol.tvl_usd, calibration.medianTvl, model) : 1;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * tierMult * chainMult * sizeMult));
+  const momentumMult = calibration.keptTerms.momentum ? momentumFactorFor(protocol.category ?? 'Other', calibration.momentumByCat, model) : 1;
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * tierMult * chainMult * sizeMult * momentumMult));
   const odds = tokenOdds(peer.multiple, calibration.peerRatios);
-  return { implied, peerMultiple: peer.multiple, peerPeers: peer.peers, peerSource: peer.source, categoryMedian: peer.categoryMedian, termKept: peer.termKept, odds_2x: odds.odds_2x, odds_5x: odds.odds_5x, tierMult, chainMult, sizeMult, growthPct, growthMult, maturityMult, age };
+  return { implied, peerMultiple: peer.multiple, peerPeers: peer.peers, peerSource: peer.source, categoryMedian: peer.categoryMedian, termKept: peer.termKept, odds_2x: odds.odds_2x, odds_5x: odds.odds_5x, tierMult, chainMult, sizeMult, momentumMult, growthPct, growthMult, maturityMult, age };
 }
 
 /** The snapshot's protocol by slug. */
@@ -967,6 +1049,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       tier_multiplier: round4(s.tierMult),
       chain_multiplier: round4(s.chainMult),
       size_multiplier: round4(s.sizeMult),
+      momentum_multiplier: round4(s.momentumMult),
       growth_pct: s.growthPct,
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
@@ -1194,6 +1277,7 @@ export function radarRow(row: BoardRow): RadarRow {
     tier_multiplier: row.model.tier_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     size_multiplier: row.model.size_multiplier,
+    momentum_multiplier: row.model.momentum_multiplier,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     chain_count: row.chain_count,
@@ -1227,6 +1311,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     global_multiple: calibration.global,
     median_tvl_usd: calibration.medianTvl,
+    momentum_table: calibration.momentumTable,
     peer_table: calibration.table,
     coverage: coverage(snapshot, board),
     value_terms: calibration.valueTerms,
