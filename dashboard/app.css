@@ -297,10 +297,10 @@ dialog.detail {
   box-shadow: 0 24px 70px rgba(0, 0, 0, 0.6);
 }
 dialog.detail::backdrop { background: rgba(11, 11, 12, 0.72); }
-.detail-inner { padding: 22px 24px 24px; }
+.detail-inner { padding: 14px 18px 14px; }
 .detail-head { display: flex; gap: 16px; align-items: flex-start; }
 .detail-head .rank-badge { margin-top: 3px; }
-.detail-head h2 { margin: 2px 0 3px; font-size: 23px; line-height: 1.2; }
+.detail-head h2 { margin: 1px 0 2px; font-size: 21px; line-height: 1.2; }
 .detail-head .sub { color: var(--muted); margin: 0; font-size: 13.5px; }
 .close {
   margin-left: auto; flex: 0 0 auto;
@@ -308,24 +308,24 @@ dialog.detail::backdrop { background: rgba(11, 11, 12, 0.72); }
   border: 1px solid var(--line-2); border-radius: 8px;
   padding: 7px 13px; font-size: 13.5px; font-weight: 650; font-family: inherit; cursor: pointer;
 }
-.detail-section { margin-top: 20px; }
-.detail-section h3 { margin: 0 0 10px; font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
-.equation { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.detail-section { margin-top: 12px; }
+.detail-section h3 { margin: 0 0 7px; font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.equation { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .equation > div {
   background: var(--bg); border: 1px solid var(--line);
-  border-radius: 8px; padding: 11px 13px;
+  border-radius: 8px; padding: 8px 11px;
 }
-.equation span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 2px; }
-.equation b { font-size: 16px; font-weight: 700; }
+.equation span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 1px; }
+.equation b { font-size: 15px; font-weight: 700; }
 .equation .total { border-color: var(--gold-dim); background: rgba(245, 184, 61, 0.07); }
 .equation .total b { color: var(--gold); }
-.check-line { margin-top: 10px; color: var(--muted); font-size: 13px; }
+.check-line { margin-top: 7px; color: var(--muted); font-size: 13px; }
 .check-line b { color: var(--green); }
 .steps { list-style: none; margin: 0; padding: 0; counter-reset: step; }
 .steps li {
   counter-increment: step;
   display: flex; gap: 13px;
-  padding: 12px 0;
+  padding: 8px 0;
   border-bottom: 1px solid var(--line);
 }
 .steps li:last-child { border-bottom: 0; }
@@ -338,7 +338,7 @@ dialog.detail::backdrop { background: rgba(11, 11, 12, 0.72); }
   display: inline-flex; align-items: center; justify-content: center;
   margin-top: 1px;
 }
-.steps li b { display: block; font-weight: 600; font-size: 14.5px; }
+.steps li b { display: block; font-weight: 600; font-size: 14px; }
 .steps li .cost { display: block; color: var(--muted); font-size: 13px; margin-top: 2px; }
 .steps li .cost b { color: var(--gold); font-weight: 650; }
 
