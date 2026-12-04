@@ -304,7 +304,7 @@
         'The watchlist is the floor: every protocol with at least ', el('b', { text: '$' + Math.round(DATA.floor_usd / 1e6) + 'M' }),
         ' of TVL and no token on record. The early radar adds ', el('b', { text: DATA.early_size + ' pre-token protocols' }),
         ' below that floor, and ', el('b', { text: DATA.child_size + ' child products' }),
-        ' at or above it, each marked CHILD with its parent named. Each implied value is peer-calibrated from live tokens\u2019 median market-cap-per-TVL. Each row carries token odds: the chance its token 2x or 5x. Implied value is a model, not a price.'
+        ' at or above it, each marked CHILD with its parent named. Each implied value is peer-calibrated from live tokens\u2019 median market-cap-per-TVL. Each row carries token odds: the chance its token 2x or 5x its implied value; sort by Odds 2x for the cheapest launches. Implied value is a model, not a price.'
       ),
       el('div', { class: 'stats' },
         el('div', { class: 'stat' }, el('span', { text: 'Median implied multiple' }), el('b', { class: 'gold', text: fmtMult(medMult) }), el('small', { text: 'per $1 of TVL, at the median row' })),
@@ -476,7 +476,7 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', null, el('b', { text: 'Token live: these protocols already trade. ' }), 'Their market cap is a fact, not a model, so they are set aside from the ranking — and they are the peers the model calibrates against. The top 48 by market cap are shown.'),
+          el('caption', null, el('b', { text: 'Token live: these protocols already trade. ' }), 'Their market cap is a fact, not a model, so they are set aside from the ranking — and they are the peers the model calibrates against.'),
           el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Status' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: '7d' }), el('th', { scope: 'col', text: 'Market cap' }), el('th', { scope: 'col', text: 'Token' }))),
           tbody
         )
@@ -506,7 +506,7 @@
     return el('div', { class: 'peer-table' },
       el('h3', { text: 'Coverage — every protocol accounted for' }),
       el('table', null,
-        el('caption', null, el('b', { text: 'Every protocol lands in exactly one bucket. ' }), 'Counts sum to the snapshot\u2019s total, TVL sums to its total. Nothing is left out, nothing counted twice.'),
+        el('caption', null, el('b', { text: 'Every protocol lands in exactly one bucket. ' }), 'Counts and TVL sum to the snapshot\u2019s totals.'),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Bucket' }), el('th', { scope: 'col', text: 'Protocols' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Share of TVL' }))),
         body
       )
@@ -543,7 +543,7 @@
     return el('div', { class: 'peer-table' },
       el('h3', { text: 'Two held-out tests — every term must win twice' }),
       el('table', null,
-        el('caption', null, el('b', { text: 'Each half predicts the other. ' }), 'Errors are median absolute log errors; lower is better. A term is used only when it beats the market median both ways.'),
+        el('caption', null, el('b', { text: 'Each half predicts the other. ' }), 'Errors are median absolute log errors; lower is better.'),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Term' }), el('th', { scope: 'col', text: 'Fit A, test B: term' }), el('th', { scope: 'col', text: 'Fit A, test B: market only' }), el('th', { scope: 'col', text: 'Fit B, test A: term' }), el('th', { scope: 'col', text: 'Fit B, test A: market only' }), el('th', { scope: 'col', text: 'Verdict' }))),
         body
       ),
@@ -575,11 +575,11 @@
     return el('div', { class: 'peer-table' },
       el('h3', { text: 'Token odds — calibrated out of sample' }),
       el('table', null,
-        el('caption', null, el('b', { text: 'Each half predicts the other half\u2019s odds. ' }), 'Predicted is the mean odds across test peers; actual is the share reaching 2x (or 5x) the multiple.'),
+        el('caption', null, el('b', { text: 'Each half predicts the other half\u2019s odds. ' }), 'Predicted is the mean odds across test peers; actual is the share reaching 2x (or 5x) their implied value.'),
         el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Direction' }), el('th', { scope: 'col', text: 'Test peers' }), el('th', { scope: 'col', text: 'Predicted 2x' }), el('th', { scope: 'col', text: 'Actual 2x' }), el('th', { scope: 'col', text: 'Predicted 5x' }), el('th', { scope: 'col', text: 'Actual 5x' }))),
         body
       ),
-      el('p', { class: 'check-line', text: 'Calibration error, in points: ' + errs + '. The odds are a signal, not a promise: a low multiple means high odds, a high one low odds.' })
+      el('p', { class: 'check-line', text: 'Calibration error, in points: ' + errs + '. The odds are a signal, not a promise: a low implied value per $1 of TVL means high odds, a high one low odds.' })
     );
   }
 
@@ -608,12 +608,12 @@
         el('span', { class: 'gold', text: 'peer multiple' }),
         ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x tier x chain x size x momentum )'
       ),
-      el('p', { style: 'margin-top:12px;' }, 'The peer multiple is the category\u2019s own median when the category term passes two held-out tests, else the market-wide median. Under ', el('b', { text: String(m.peer_min_count) + ' live peers' }), ', a category takes the market median, so one outlier never sets it. Multiples are clamped to ', el('b', { text: m.peer_multiple_floor + 'x – ' + m.peer_multiple_cap + 'x' }), '. The test below decides which terms are used; each multiplier is 1 unless its term passed both tests.'),
-      el('p', { style: 'margin-top:12px;' }, 'Four more signals sit on every row, none in the formula: ', el('b', { text: 'chains' }), ', ', el('b', { text: 'category share' }), ', ', el('b', { text: 'category TVL rank' }), ', and ', el('b', { text: 'implied value per $1 of TVL' }), '. They help judge a row, never change its implied value.'),
-      el('p', { style: 'margin-top:12px;' }, 'The board ranks every rankable pre-token protocol, not just the watchlist: ', el('b', { text: DATA.child_size + ' child products' }), ' at or above the floor are ranked too, each marked CHILD with its parent. A product of a parent is not a standalone launch; the watchlist is a floor, never a ceiling.'),
-      el('p', { style: 'margin-top:12px;' }, 'Every value term is tested held out, twice: the peers split in half by slug, each half predicts the other, and a term is used only when it beats the market median both ways. The terms: per-category median, growth, maturity, TVL-tier, chain-count, continuous size, category momentum. A term that wins one direction and loses the other is dropped, as is an untestable one.'),
-      el('p', { style: 'margin-top:12px;' }, 'Every row carries ', el('b', { text: 'token odds' }), ': the probability its token 2x or 5x, the share of live peers whose market-cap-per-TVL reaches 2x (or 5x) its multiple. A low multiple means high odds, the bar is low; a high multiple means low odds. The odds are held-out tested too: each half predicts the other half\u2019s odds, and the table compares predicted odds to the rates the peers reach.'),
-      el('p', { style: 'margin-top:12px;' }, 'Every row carries a ', el('b', { text: 'farm verdict' }), ': the farm cost in gas and time, the implied value per $1 of gas, and the net per active hour. The verdict costs the farm; it promises no return, and no allocation share is assumed.'),
+      el('p', { style: 'margin-top:12px;' }, 'The peer multiple is the category\u2019s own median when its term passes two held-out tests, else the market-wide median. Under ', el('b', { text: String(m.peer_min_count) + ' live peers' }), ', a category takes the market median, so one outlier never sets it. Multiples are clamped to ', el('b', { text: m.peer_multiple_floor + 'x – ' + m.peer_multiple_cap + 'x' }), '. Each multiplier is 1 unless its term passed both tests.'),
+      el('p', { style: 'margin-top:12px;' }, 'Four more signals sit on every row, none in the formula: ', el('b', { text: 'chains' }), ', ', el('b', { text: 'category share' }), ', ', el('b', { text: 'category TVL rank' }), ', and ', el('b', { text: 'implied value per $1 of TVL' }), '. They help judge a row, never change it.'),
+      el('p', { style: 'margin-top:12px;' }, 'The board ranks every rankable pre-token protocol, not just the watchlist: ', el('b', { text: DATA.child_size + ' child products' }), ' at or above the floor are ranked too, each marked CHILD with its parent. A product is not a standalone launch; the watchlist is a floor, never a ceiling.'),
+      el('p', { style: 'margin-top:12px;' }, 'Every value term is tested held out, twice: the peers split in half by slug, each half predicts the other, and a term is used only when it beats the market median both ways. The terms: per-category median, growth, maturity, TVL-tier, chain-count, size, momentum. A term that wins one direction and loses the other is dropped, as is an untestable one.'),
+      el('p', { style: 'margin-top:12px;' }, 'Every row carries ', el('b', { text: 'token odds' }), ': the probability its token 2x or 5x, the share of live peers whose market-cap-per-TVL reaches 2x (or 5x) its implied value per $1 of TVL. A low implied value per $1 of TVL means high odds, the bar is low; a high one means low odds. The odds are held-out tested too: each half predicts the other half\u2019s odds, and the table compares predicted odds to the rates the peers reach.'),
+      el('p', { style: 'margin-top:12px;' }, 'Every row carries a ', el('b', { text: 'farm verdict' }), ': the farm cost in gas and time, the implied value per $1 of gas, and the net per active hour. It costs the farm; it promises no return, and no allocation share is assumed.'),
       el('div', { class: 'peer-table' },
         el('table', null,
           el('caption', null, el('b', { text: 'Peer calibration, from this snapshot\u2019s live tokens. ' }), 'A category\u2019s multiple is its own median when the term passes both tests, else the market median.'),
@@ -626,7 +626,7 @@
       oddsSection(),
       el('div', { class: 'note' },
         el('b', { text: 'Read it honestly. ' }),
-        'TVL and seven-day growth come from the snapshot. Age is the time since first listing; an unlisted age uses ' + String(m.unknown_age_days) + ' days. The multiple uses circulating market cap, the value the snapshot records — a launch\u2019s fully-diluted value would typically be higher, so this reads conservative. Implied value is an estimate, not a price, and this is not financial advice.'
+        'TVL and seven-day growth come from the snapshot. Age is the time since first listing; an unlisted age uses ' + String(m.unknown_age_days) + ' days. The multiple uses circulating market cap, the value the snapshot records — a launch\u2019s fully-diluted value would typically be higher, so this reads conservative. Implied value is an estimate, not a price.'
       )
     );
   }
@@ -679,7 +679,7 @@
         (row.category_median !== null && row.category_median !== undefined && row.category_term_kept)
           ? ' The multiple is the category median ' + fmtMult(row.category_median) + ': the term passed both tests.'
           : ' The category term did not pass both tests, so the multiple is the market median ' + fmtMult(DATA.global_multiple) + '.',
-        ' Token odds 2x ' + fmtShare(row.odds_2x) + ' and 5x ' + fmtShare(row.odds_5x) + ': the share of live peers at least 2x (or 5x) this multiple.',
+        ' Token odds 2x ' + fmtShare(row.odds_2x) + ' and 5x ' + fmtShare(row.odds_5x) + ': the share of live peers at least 2x (or 5x) its implied value per $1 of TVL.',
         (row.tier_multiplier !== undefined && row.tier_multiplier !== 1) ? ' TVL-tier factor ' + row.tier_multiplier.toFixed(3) + 'x applied.' : '',
         (row.chain_multiplier !== undefined && row.chain_multiplier !== 1) ? ' Chain factor ' + row.chain_multiplier.toFixed(3) + 'x applied.' : '',
         (row.size_multiplier !== undefined && row.size_multiplier !== 1) ? ' Size factor ' + row.size_multiplier.toFixed(3) + 'x applied.' : '',
