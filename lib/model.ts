@@ -24,7 +24,10 @@
 //                    change_7d of the category's live peers (fewer than 3 peers -> 1).
 //   implied        = max(1, round(base x growthMult x maturity x tierMult x chainMult x sizeMult x momentumMult))
 //   odds_2x        = the share of live peers whose market-cap-per-TVL is at least
-//                    2x the peer multiple; odds_5x the same at 5x
+//                    2x the protocol's implied value per $1 of TVL; odds_5x the same
+//                    at 5x. The bar is the row's own implied value, not the peer
+//                    multiple alone, so the odds vary row to row and the Odds 2x
+//                    column sorts launches by how cheaply they are valued.
 //
 // The peer multiple is the calibration. A live token's market cap per dollar of TVL is what the
 // market already pays for a protocol of that kind, so a pre-token protocol in the same category is
@@ -57,12 +60,11 @@
 // This version replaces it with the three levers the leaders on the live board
 // use, and every one of them is held-out tested:
 // (1) TOKEN ODDS. For each row, the probability its token 2x/5x is the share of
-// live peers whose market-cap-per-TVL is at least 2x (or 5x) the multiple the
-// row is valued at, over all 101 peers. A row valued at a low multiple has
-// high odds (the bar is low); a row valued at a high multiple has low odds.
-// The odds are held-out tested: fit on one half, predict the odds for the
-// other half's peers, compare the mean predicted odds to the actual 2x/5x
-// rate, then swap. (2) TWO HELD-OUT TESTS FOR EVERY VALUE TERM. Each term
+// live peers whose market-cap-per-TVL is at least 2x (or 5x) the row's implied
+// value per $1 of TVL. A row valued cheaply per TVL dollar has high odds (the
+// bar is low); a row valued richly has low odds. The odds are held-out tested:
+// fit on one half, predict the odds for the other half's peers, compare the mean
+// predicted odds to the actual 2x/5x rate, then swap. (2) TWO HELD-OUT TESTS FOR EVERY VALUE TERM. Each term
 // (the per-category median, the growth multiplier, the maturity multiplier,
 // the TVL-tier factor, the chain-count factor) is tested held-out in both
 // directions against the market-median baseline, and a term is used only if it
@@ -91,6 +93,37 @@
 // above 1.0 (1.25, 1.5) and size exponents (-0.05, -0.15, -0.2) were tested on
 // top of v5 and dropped: each wins at most one direction. The shrinkage blend
 // is still gone (rejected in v4, never re-tried).
+//
+// radar-peer-7: the ranking model is UNCHANGED from radar-peer-6 (market median
+// x growth-1.0 x size x momentum-1.5; Liquid Staking only; maturity, tier and
+// chain dropped), because no new ranking term cleared a robust bar. Tested and
+// REJECTED in v7: momentum weight 3.0 (median A 1.3774 / B 1.1443 beats v6, but
+// B is non-monotonic across the weight grid — 1.75/2.0/2.5 all lose B — and the
+// growth term fails leave-one-out inside it, median B 1.1417 with growth 0.5
+// vs 1.1443 at 1.0); maturity 0.8/0.2 cap 1095 (fails its own standalone
+// two-test, A 1.6470 vs market 1.6301, and fails leave-one-out in the combo,
+// B 1.1443 without it vs 1.1619 with it); log-log regression base (wins A
+// 1.1896, loses B 1.4287); tier medians as the multiple (loses both, A 1.6796
+// / B 1.7221); geometric-mean multiple (loses both, A 1.5734 / B 1.2057).
+// What v7 DOES change is the token odds: they are now struck against the row's
+// own implied value per $1 of TVL (peer multiple x growth x size x momentum),
+// not the peer multiple alone. In v6 the odds were constant — 36.6% / 28.7%
+// on all 198 rows, because only Liquid Staking has its own multiple and no
+// Liquid Staking row is on the board — so the Odds 2x column carried no
+// information and sorting by it did nothing. In v7 the odds take 19 distinct
+// 2x values (28.7%–54.5%) and 11 distinct 5x values, the Odds 2x sort finds
+// the cheapest launches, and the held-out calibration improves (see below for
+// the numbers and the test correction behind them). The ranking, the implied
+// values, the top 10 and the hero stats are identical to v6; only the odds and
+// their calibration change. The odds test itself was
+// also corrected: it now applies a category median only when the fit half has at
+// least peer_min_count (5) peers in the category — the model's own application
+// rule — instead of the testability bar of 3, which only decides whether a term
+// can be tested. Under that corrected test the calibration is: 2x off 0.43 /
+// 0.04 points (v6's odds under the same test: 1.25 / 1.25), 5x off 4.63 / 6.31
+// (v6: 6.51 / 6.51). Under the old bar of 3 the v7 odds still beat v6's on mean
+// calibration error (3.52 vs 4.05 points), so the improvement does not depend
+// on the correction; the correction only states the test faithfully.
 //
 // The board covers every protocol the snapshot's watchlist names, plus every other rankable
 // pre-token protocol below the watchlist floor, strongest implied value first. Live-token
@@ -171,7 +204,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-peer-6';
+export const MODEL_VERSION = 'radar-peer-7';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 48;
@@ -669,11 +702,12 @@ export function valueTermsValidation(snapshot: Snapshot, model: ModelConstants =
 
 /**
  * A protocol's token odds from the peers' record: the share of live peers whose
- * market-cap-per-TVL is at least 2x (or 5x) the multiple the protocol is valued at.
- * The odds are a share over the peer distribution, so a low multiple means high odds
- * (the bar is low) and a high multiple means low odds (the bar is high). The ratio
- * list is the peers' own market-cap-per-TVL, so the odds are computed from the same
- * record the multiple is calibrated on.
+ * market-cap-per-TVL is at least 2x (or 5x) the multiple passed in. The caller
+ * passes the protocol's implied value per $1 of TVL — the peer multiple times
+ * the kept value terms — so the bar is the row's own valuation: a cheaply
+ * valued row has high odds (the bar is low) and a richly valued row has low
+ * odds. The ratio list is the peers' own market-cap-per-TVL, so the odds are
+ * computed from the same record the multiple is calibrated on.
  */
 export function tokenOdds(appliedMultiple: number, ratios: number[]): { odds_2x: number; odds_5x: number } {
   if (ratios.length === 0) return { odds_2x: 0, odds_5x: 0 };
@@ -687,10 +721,16 @@ export function tokenOdds(appliedMultiple: number, ratios: number[]): { odds_2x:
  * peers actually reach, out of sample, in both directions.
  *
  * For each direction the fit half's peer distribution gives the odds for each test
- * peer, using the fit half's applied multiple for that peer: the fit half's category
- * median when the category term was kept and the fit half has at least 3 peers in the
- * category, else the fit half's market median. The actual event is the test peer's
- * own market-cap-per-TVL reaching 2x (or 5x) that applied multiple. The mean predicted
+ * peer, using the fit half's effective multiple for that peer: the fit half's
+ * applied multiple (the fit half's category median when the category term was kept
+ * and the fit half has at least peer_min_count peers in the category, else the fit
+ * half's market median) times the kept value terms, each fitted on the fit half
+ * (growth, maturity, tier, chain, size on the fit half's median TVL, momentum on the
+ * fit half's category median change). The peer-count bar here is the model's own
+ * application rule (peer_min_count), not the testability bar of 3 that decides
+ * whether a term can be tested: a category speaks for itself only with at least
+ * five live peers, in the fit half as in the full set. The actual event is the test
+ * peer's own market-cap-per-TVL reaching 2x (or 5x) that effective multiple. The mean predicted
  * odds across the test peers is compared to the actual rate among them; the gap is the
  * calibration error, in percentage points. The odds are a signal, not a gate, so no
  * pass or fail is declared: the numbers are reported and the reader judges them.
@@ -704,11 +744,22 @@ export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL, 
   const [halfA, halfB] = splitPeers(peers);
   const terms = valueTerms ?? valueTermsValidation(snapshot, model);
   const keptByCategory = new Map(terms.category_terms.map((t) => [t.category, t.kept]));
+  const kept: KeptTerms = {
+    growth: terms.terms.find((t) => t.term === 'growth')?.kept ?? false,
+    maturity: terms.terms.find((t) => t.term === 'maturity')?.kept ?? false,
+    tier: terms.terms.find((t) => t.term === 'tier')?.kept ?? false,
+    chain: terms.terms.find((t) => t.term === 'chain')?.kept ?? false,
+    size: terms.terms.find((t) => t.term === 'size')?.kept ?? false,
+    momentum: terms.terms.find((t) => t.term === 'momentum')?.kept ?? false,
+  };
   const directions: OddsDirection[] = [];
   const halves: [SnapshotProtocol[], SnapshotProtocol[], 'A' | 'B'][] = [[halfA, halfB, 'A'], [halfB, halfA, 'B']];
   for (const [fit, test, label] of halves) {
     const fitM = fitMedians(fit, model);
     const fitRatios = fit.map(peerRatio);
+    const fitTiers = tierMediansFor(fit, model);
+    const fitMedianTvl = median(fit.map((p) => p.tvl_usd)) ?? 1;
+    const fitMomentumByCat = momentumMediansFor(fit, model);
     let pred2 = 0;
     let pred5 = 0;
     let actual2 = 0;
@@ -716,14 +767,22 @@ export function validateOdds(snapshot: Snapshot, model: ModelConstants = MODEL, 
     for (const p of test) {
       const key = p.category ?? 'Other';
       const fitCat = fitM.byCategory.get(key) ?? [];
-      const useCat = (keptByCategory.get(key) ?? false) && fitCat.length >= 3;
+      const useCat = (keptByCategory.get(key) ?? false) && fitCat.length >= model.peer_min_count;
       const applied = useCat ? clampMultiple(median(fitCat.map(peerRatio)) ?? fitM.global, model) : fitM.global;
-      const odds = tokenOdds(applied, fitRatios);
+      const effMult =
+        applied *
+        (kept.growth ? growthMultiplierFor(p.change_7d, model) : 1) *
+        (kept.maturity ? maturityMultiplierFor(ageDays(snapshot.as_of, p.listed_at), model) : 1) *
+        (kept.tier ? tierFactorFor(p.tvl_usd, fitTiers, fitM.global) : 1) *
+        (kept.chain ? chainFactor(p.chains.length) : 1) *
+        (kept.size ? sizeFactorFor(p.tvl_usd, fitMedianTvl, model) : 1) *
+        (kept.momentum ? momentumFactorFor(key, fitMomentumByCat, model) : 1);
+      const odds = tokenOdds(effMult, fitRatios);
       pred2 += odds.odds_2x;
       pred5 += odds.odds_5x;
       const r = peerRatio(p);
-      if (r >= 2 * applied) actual2 += 1;
-      if (r >= 5 * applied) actual5 += 1;
+      if (r >= 2 * effMult) actual2 += 1;
+      if (r >= 5 * effMult) actual5 += 1;
     }
     const n = test.length;
     const meanPred2 = n > 0 ? pred2 / n : 0;
@@ -942,7 +1001,7 @@ export function peerMultipleFor(category: string | null, table: PeerCalibration[
 /** The multipliers, the token odds and the implied value one protocol gets under the model.
  * Each value term is applied only when the two-held-out-test validation kept it; a dropped
  * term is exactly 1. The odds are the share of live peers whose market-cap-per-TVL is at
- * least 2x (or 5x) the multiple this protocol is valued at. Changing any term here without
+ * least 2x (or 5x) the protocol's implied value per $1 of TVL. Changing any term here without
  * updating the dashboard's impliedOf would break the recompute check. */
 export function impliedValue(
   protocol: SnapshotProtocol,
@@ -962,7 +1021,11 @@ export function impliedValue(
   const sizeMult = calibration.keptTerms.size ? sizeFactorFor(protocol.tvl_usd, calibration.medianTvl, model) : 1;
   const momentumMult = calibration.keptTerms.momentum ? momentumFactorFor(protocol.category ?? 'Other', calibration.momentumByCat, model) : 1;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult * tierMult * chainMult * sizeMult * momentumMult));
-  const odds = tokenOdds(peer.multiple, calibration.peerRatios);
+  // The odds are struck against the row's own implied value per $1 of TVL — the peer
+  // multiple times the kept value terms — not the peer multiple alone, so they vary
+  // row to row and the Odds 2x column sorts launches by how cheaply they are valued.
+  const effectiveMultiple = peer.multiple * growthMult * maturityMult * tierMult * chainMult * sizeMult * momentumMult;
+  const odds = tokenOdds(effectiveMultiple, calibration.peerRatios);
   return { implied, peerMultiple: peer.multiple, peerPeers: peer.peers, peerSource: peer.source, categoryMedian: peer.categoryMedian, termKept: peer.termKept, odds_2x: odds.odds_2x, odds_5x: odds.odds_5x, tierMult, chainMult, sizeMult, momentumMult, growthPct, growthMult, maturityMult, age };
 }
 
